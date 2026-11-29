@@ -5,7 +5,7 @@ description: Safely implement and review Rust changes in sshproxy, preserving it
 
 # Rust development skill
 
-1. Read `/AGENTS.md` and `/DEVELOPMENT.md` (repository root) before editing.
+1. Read `AGENTS.md` and `DEVELOPMENT.md` at the repository root before editing.
 2. Trace the public behavior through callers, trait boundaries, error mappings, and shutdown paths before changing implementation.
 3. Preserve the `Connector` abstraction: protocol code must not depend on `russh` internals.
 4. Keep destination failures distinct from SSH session failures. Do not trigger SSH reconnects for ordinary destination refusal, timeout, or block-list outcomes.
