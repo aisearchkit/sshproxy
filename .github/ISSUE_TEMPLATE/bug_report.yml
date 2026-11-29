@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a reproducible sshproxy defect.
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include passwords, tokens, private keys, customer data, or unredacted production configuration. Report suspected security vulnerabilities privately.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: "v0.0.1 / commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - HTTP forward proxy
+        - HTTP CONNECT
+        - SOCKS5
+        - SSH session / reconnect
+        - Configuration / CLI
+        - Metrics / logging
+        - Build / release
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, runtime environment, and Rust toolchain if building from source.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include sanitized error messages and relevant logs. Redact hostnames, IPs, usernames, and secrets as needed.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Frequency
+      options:
+        - Always
+        - Intermittent
+        - Only under load
+        - Unable to reproduce consistently
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I have removed credentials, private keys, tokens, customer data, and sensitive production identifiers.
+          required: true

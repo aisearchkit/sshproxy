@@ -8,6 +8,8 @@
 - SSH recovery waits now subscribe safely to generation notifications and only retry on a replacement session, preventing missed wakeups and repeated channel-open attempts against a dead session.
 - Added full-duplex backpressure regression coverage across 1-byte through 32 KiB copy buffers, with large payloads and half-close in both directions.
 - Added a live SOCKS5 server regression test proving SSH destination-open timeouts reach clients as the correct SOCKS5 reply, plus exhaustive HTTP/SOCKS5 connector-error mapping tests.
+- Added real TCP HTTP CONNECT regression coverage for upstream connection timeouts, early client disconnect propagation, simultaneous bidirectional payload transfer, and clean half-close handling.
+- Added contributor/agent guidance, protocol testing and issue-triage skills, and structured GitHub issue/PR templates; removed the obsolete Copilot-specific instructions file.
 
 ## 0.0.1 — initial public release
 

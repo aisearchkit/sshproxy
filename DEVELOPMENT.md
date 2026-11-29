@@ -1,0 +1,117 @@
+# Development guide
+
+## Requirements
+
+- Use the toolchain pinned in `rust-toolchain.toml`.
+- Install the `rustfmt` and `clippy` components.
+- `cargo-audit` is required for the dependency audit.
+- The project is a single Rust binary crate; no generated source is required for normal development.
+
+## Quick start
+
+```sh
+cargo build --locked
+cargo run --locked -- --help
+```
+
+For the interactive setup flow, run `cargo run --locked -- init`. For normal operation, pass a configuration file with `-c/--config`; see [CONFIGURATION.md](CONFIGURATION.md).
+
+## Validation before a PR
+
+Run all of the following from the repository root:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
+cargo test --release --all-targets --all-features --locked
+cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+git diff --check
+```
+
+For a release-sensitive change, also run:
+
+```sh
+cargo build --release --locked
+```
+
+The audit exception is narrowly documented in `.github/workflows/ci.yml`; do not broaden or remove it without checking the advisory and dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed.
+
+## Architecture map
+
+| Area | Responsibility |
+|---|---|
+| `src/main.rs` | CLI, configuration loading, listener startup, process lifecycle |
+| `src/config.rs` | YAML schema, validation, human-readable durations/sizes, environment expansion |
+| `src/connector.rs` | SSH-independent `Connector` contract and typed `ConnectError` |
+| `src/ssh_connector.rs` | SSH session lifecycle, reconnect, channel opens, poison/cooldown tracking |
+| `src/proxy_http.rs` | HTTP forward proxy and HTTP CONNECT upgrade/tunnel |
+| `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel |
+| `src/tunnel.rs` | Full-duplex copying, backpressure, half-close |
+| `src/async_close.rs` | Bounded close handshake abstraction |
+| `src/connect_log.rs`, `src/metrics.rs` | Connection reporting and metrics |
+
+The `Connector` trait is the seam between the protocol adapters and SSH. Tests should use deterministic fake connectors rather than requiring a live SSH server.
+
+## Protocol regression requirements
+
+For changes affecting HTTP CONNECT or SOCKS5, cover as applicable:
+
+- Real listener/client protocol negotiation, not only helper return values.
+- Upstream connector failures and exact HTTP status / SOCKS5 reply mapping.
+- Client disconnect before or immediately after tunnel establishment.
+- Upstream disconnect and I/O errors.
+- Simultaneous client-to-upstream and upstream-to-client payloads.
+- Half-close in each direction, including delivery of buffered bytes before EOF.
+- Backpressure with payloads larger than the internal copy buffer.
+- Timeouts and cancellation without leaked tasks, permits, or active-connection metrics.
+
+Use bounded `tokio::time::timeout` around tests that could hang. Use small duplex capacities to force backpressure. Assert complete payload equality and EOF propagation, not merely that a task returned `Ok(())`. Keep protocol tests independent of DNS and external services by using loopback TCP listeners and in-memory duplex streams.
+
+## Configuration and compatibility
+
+- Keep duration and byte-size parsing consistent with existing deserializers in `src/config.rs`.
+- Preserve strict YAML validation (`deny_unknown_fields`) and explicit environment expansion rules.
+- Update `CONFIGURATION.md` and relevant tests whenever a config field or default changes.
+- Treat HTTP status codes and SOCKS5 reply codes as public behavior. Update both protocol mappings when `ConnectError` semantics change.
+
+## Logging and security
+
+- Do not log credentials, private key contents, tokens, full authorization headers, or sensitive request payloads.
+- Prefer bounded and rate-limited logs for repeated failures.
+- Sanitize examples in docs and issues; do not add internal hostnames, private IPs, or production identifiers.
+- Avoid retrying a tunnel after payload forwarding has begun: the operation may be non-idempotent and replay can corrupt application semantics.
+
+## Issue and PR lifecycle
+
+### Filing an issue
+
+Use the GitHub issue templates. Include:
+
+- Project version/commit, OS, architecture, and Rust toolchain when relevant.
+- Protocol and operation (`HTTP`, `CONNECT`, `SOCKS5`, SSH session, configuration, release/build).
+- Expected and observed behavior, exact sanitized error text, and minimal reproduction.
+- Relevant sanitized configuration with all secrets and internal identifiers removed.
+- Whether the issue is deterministic, intermittent, or load-dependent.
+
+Do not attach tokens, SSH private keys, passwords, customer data, or unredacted production logs. Report suspected security vulnerabilities privately through GitHub's security advisory mechanism rather than a public issue.
+
+### Preparing a PR
+
+- Link the issue (`Fixes #123` where appropriate).
+- Explain root cause, implementation, externally visible behavior, and compatibility impact.
+- Add tests reproducing the original failure and covering cancellation/error paths.
+- Update changelog/docs if user-visible behavior changes.
+- Include exact local validation commands and results.
+- Keep one logical change per PR; do not mix formatting-only churn with behavior changes.
+- Do not merge while required checks are pending or failing.
+
+## Commit conventions
+
+Use concise conventional subjects, for example:
+
+- `fix: propagate HTTP CONNECT client disconnects`
+- `test: cover SOCKS5 half-close behavior`
+- `docs: define issue and development workflow`
+
+Keep commits reviewable and avoid committing build output, local configuration, credentials, or generated artifacts.

@@ -1,0 +1,35 @@
+name: Feature request
+description: Propose a focused improvement to sshproxy.
+title: "feat: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Describe the problem and desired outcome. Avoid including credentials or sensitive infrastructure details.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What limitation or workflow problem motivates this request?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the user-visible behavior and, if relevant, CLI/config examples.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Compatibility, security, and operational impact
+      description: Consider HTTP/SOCKS5 behavior, SSH lifecycle, resource limits, and defaults.
+    validations:
+      required: false
