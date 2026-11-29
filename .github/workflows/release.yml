@@ -1,0 +1,140 @@
+name: Release
+
+# Triggers on version tags like `v0.0.1`. To cut a release:
+#   git tag v0.0.1 && git push origin v0.0.1
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  # Lets you re-run a build from the Actions tab without pushing a new tag,
+  # e.g. to test the workflow itself. Uploads nothing unless a matching tag exists.
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create the release and upload assets
+
+env:
+  APP: sshproxy
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_cross: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            use_cross: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            use_cross: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_cross: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Ensure target installation
+        if: ${{ !matrix.use_cross }}
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Verify target installation
+        if: ${{ !matrix.use_cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking target: ${{ matrix.target }}"
+          rustup target list --installed
+          rustup target list --installed | grep -Fx "${{ matrix.target }}" || {
+            echo "Target ${{ matrix.target }} is not installed" >&2
+            exit 1
+          }
+
+      - name: Cache cargo registry/build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.use_cross
+        uses: taiki-e/install-action@cross
+
+      - name: Test and dependency audit
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo test --all-targets --all-features --locked
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+
+      - name: Build (cross)
+        if: matrix.use_cross
+        run: cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Build (cargo)
+        if: ${{ !matrix.use_cross }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: startsWith(github.ref, 'refs/tags/') && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          staging="${APP}-${version}-${{ matrix.target }}"
+          mkdir -p "$staging"
+          bin="target/${{ matrix.target }}/release/${APP}"
+          strip "$bin" 2>/dev/null || true
+          cp "$bin" "$staging/"
+          cp README.md CONFIGURATION.md CHANGELOG.md LICENSE "$staging/"
+          tar czf "${staging}.tar.gz" "$staging"
+          shasum -a 256 "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
+
+      - name: Package (Windows)
+        if: startsWith(github.ref, 'refs/tags/') && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${env:GITHUB_REF_NAME}"
+          $staging = "${env:APP}-${version}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${env:APP}.exe" "$staging/"
+          Copy-Item -Path @("README.md", "CONFIGURATION.md", "CHANGELOG.md", "LICENSE") -Destination "$staging/"
+          Compress-Archive -Path $staging -DestinationPath "${staging}.zip"
+          Get-FileHash "${staging}.zip" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  ${staging}.zip" } | Out-File -Encoding ascii "${staging}.zip.sha256"
+
+      - name: Upload to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          # One job per matrix target; this action appends assets to the same
+          # release rather than overwriting it, so running it from every job is
+          # what actually gets all platforms attached to one release.
+          files: |
+            ${{ env.APP }}-*.tar.gz
+            ${{ env.APP }}-*.tar.gz.sha256
+            ${{ env.APP }}-*.zip
+            ${{ env.APP }}-*.zip.sha256
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

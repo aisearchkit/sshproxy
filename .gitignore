@@ -1,0 +1,34 @@
+**/target/
+
+**/*.rs.bk
+
+*.pdb
+
+# Cargo.lock
+
+.env
+.env.*
+!.env.example
+
+.vscode/
+.idea/
+*.iml
+
+# macOS
+.DS_Store
+.AppleDouble
+._*
+# Windows
+Thumbs.db
+[Dd]esktop.ini
+
+# dist
+*.zip
+*.tar.gz
+
+# Local credentials and runtime configuration
+/gh_token
+*.token
+/sshproxy.yml
+/sshproxy.local.yml
+/.sshproxy/

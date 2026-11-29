@@ -1,0 +1,68 @@
+# sshproxy
+
+A high-performance HTTP CONNECT / forward-HTTP and SOCKS5 proxy carried over one persistent SSH connection. It reconnects when the SSH transport itself fails, while isolating destination failures so one unreachable host does not take down healthy tunnels.
+
+## Quick start
+
+```bash
+sshproxy init
+sshproxy -c ~/sshproxy.yml
+```
+
+`init` asks for the SSH endpoint, user, identity key and local proxy ports. It fetches the SSH server host key for pinning; **verify the displayed key fingerprint with the server administrator before trusting it**. Host-key pinning is mandatory: sshproxy refuses to connect if the configured key is missing or does not match.
+
+A minimal configuration looks like this:
+
+```yaml
+proxy:
+  http:
+    listen: 127.0.0.1:2080
+  socks5:
+    listen: 127.0.0.1:3080
+ssh:
+  user: myuser
+  identity_file: ~/.ssh/id_ed25519
+  server: ssh.example.com:22
+  server_public_key_file: ~/.ssh/ssh.example.com.pub
+```
+
+Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.1:3080`.
+
+## Production defaults
+
+- SSH server host-key verification is required for both the target and an optional jump host.
+- Proxy and metrics listeners bind to loopback by default. Binding any unauthenticated listener to a non-loopback address is rejected unless `proxy.allow_unauthenticated_remote: true` is explicitly set. There is no built-in client authentication; only enable remote binding behind a restrictive firewall or private network.
+- HTTP/SOCKS5 share a bounded concurrency limit (default 1024). Buffer memory is bounded to 512 MiB based on the configured connection limit and per-direction copy buffer.
+- HTTP request headers have a 30-second read deadline and a 64 KiB size limit.
+- SIGINT/SIGTERM stop listeners and drain active connections for up to 30 seconds before forced shutdown.
+- SSH keepalives detect silent dead links; reconnect backoff prevents rapid reconnect storms.
+
+## Diagnostics
+
+CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS and cannot read TLS alerts or certificate errors. It now records the first half-close direction, bytes transferred in both directions, elapsed time, SSH-session invalidation, and TCP reset/EOF errors. A short upstream-first close is called out as a possible cause of a client-side TLS `UNEXPECTED_EOF`, without falsely claiming which network hop caused it.
+
+For more detail, run with `RUST_LOG=debug`:
+
+```bash
+RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui
+```
+
+## Documentation
+
+- [Changelog](CHANGELOG.md)
+- [Configuration reference](CONFIGURATION.md) — timeouts, keepalive, reconnect backoff, jump hosts, SSH algorithms, channel window and metrics.
+- [Build and release](#build)
+
+## Build
+
+```bash
+cargo build --release --locked
+cargo test --all-targets --all-features --locked
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+The executable and package are named `sshproxy` on Linux, macOS and Windows. Release archives use `sshproxy-<version>-<target>`.
+
+## License
+
+See [LICENSE](LICENSE).

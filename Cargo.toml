@@ -1,0 +1,107 @@
+[package]
+name = "sshproxy"
+version = "0.0.1"
+edition = "2024"
+description = "An SSH-tunneled HTTP/SOCKS5 forward proxy, like `ssh -D` but with plain HTTP and CONNECT support and better reconnection behaviour."
+
+[dependencies]
+
+# Command-line argument parser with derive macro support
+clap = { version = "4.6", features = ["derive"] }
+
+# Logging facade providing a common logging API
+log = "0.4"
+
+# Environment-based logger implementation (RUST_LOG support)
+env_logger = "0.11"
+
+# Safe self-referential structs with generated lifetime management
+ouroboros = "0.18"
+
+# Atomically swappable Arc
+arc-swap = "1.9"
+
+# Address parsing and networking address utilities
+addr = "0.15"
+
+# Serialization and deserialization framework
+serde = { version = "1.0", features = ["derive"] }
+
+# YAML serialization/deserialization support based on saphyr
+serde-saphyr = "2.1"
+
+# Async retry framework with backoff strategies
+# tokio-sleep feature provides Tokio timer integration
+backon = { version = "1.6", features = ["tokio-sleep"] }
+
+# Async primitives and Future utilities
+futures = "0.3"
+
+# A set of types for representing HTTP requests and responses
+http = "1.5"
+
+# Types and traits for working with bytes
+bytes = "1.12"
+
+# Combinators and adapters for HTTP request or response bodies
+http-body-util = "0.1"
+
+# Async runtime
+# rt-multi-thread/macros: runtime and `#[tokio::main]`
+# net: TCP/UDP networking support
+# time/sync/io-util: timeouts, Notify/watch/SetOnce, copy_bidirectional
+# signal: Ctrl+C/SIGTERM, so the interactive UI can restore the terminal on exit
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+
+# HTTP library
+# http1: HTTP/1.x protocol support
+# server: HTTP server support
+hyper = { version = "1.12", features = ["http1", "server", "client"] }
+
+# Tokio integration utilities for hyper
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+# Tracks spawned tunnel/HTTP driver tasks so graceful shutdown can drain them.
+tokio-util = { version = "0.7", features = ["rt"] }
+
+# SOCKS5 client implementation
+fast-socks5 = "1.0"
+
+# SSH protocol implementation
+# Provides SSH client/server, transport, and channel support
+russh = "0.65.4"
+
+# Maintained UTC timestamp formatting for structured logs.
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting"] }
+
+# Metrics with sysinfo
+sysinfo = "0.39"
+
+# Terminal size, for the interactive status bar
+terminal_size = "0.4"
+
+# Display width of text (CJK, symbols) when fitting status bar lines to the terminal
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Turns on ANSI escape sequence handling in the Windows console
+enable-ansi-support = "0.3"
+
+[profile.release]
+# Enable maximum optimization
+opt-level = 3
+
+# Enable link-time optimization
+lto = true
+
+# Reduce code generation units for better optimization
+codegen-units = 1
+
+# Remove debug symbols from binary
+strip = true
+
+# Abort on panic to reduce binary size
+panic = "abort"
+
+# Disable incremental compilation for release builds
+incremental = false

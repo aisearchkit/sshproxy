@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: test
+        run: cargo test --all-targets --all-features --locked
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Dependency security audit
+        # chrono remains in Cargo.lock only as russh-util's wasm32-specific dependency;
+        # sshproxy releases target native Linux, macOS and Windows platforms.
+        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+
+      - name: build (debug)
+        run: cargo build --locked
