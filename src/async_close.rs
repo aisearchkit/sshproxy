@@ -51,6 +51,13 @@ pub async fn close_with_timeout<C: AsyncClose + Unpin + ?Sized>(
 mod tests {
   use super::*;
   use std::task::{Context, Poll};
+  use tokio::io::{AsyncWrite, DuplexStream};
+
+  impl AsyncClose for DuplexStream {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      self.as_mut().poll_shutdown(cx)
+    }
+  }
 
   struct NeverClose;
 

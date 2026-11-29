@@ -218,11 +218,8 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::io;
-  use std::pin::Pin;
   use std::sync::Mutex;
-  use std::task::{Context, Poll};
-  use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
   #[test]
   fn maps_connector_failures_to_socks5_reply_codes() {
@@ -263,12 +260,6 @@ mod tests {
   }
 
   struct FailingConnector;
-
-  impl AsyncClose for DuplexStream {
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-      self.as_mut().poll_shutdown(cx)
-    }
-  }
 
   impl Connector for FailingConnector {
     type Connection = DuplexStream;
