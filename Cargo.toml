@@ -75,7 +75,7 @@ russh = "0.65.4"
 time = { version = "0.3.55", default-features = false, features = ["std", "formatting"] }
 
 # Metrics with sysinfo
-sysinfo = "0.39"
+sysinfo = "0.40"
 
 # Terminal size, for the interactive status bar
 terminal_size = "0.4"
