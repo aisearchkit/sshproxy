@@ -276,6 +276,20 @@ impl Metrics {
     );
     write_metric(
       &mut out,
+      "sshproxy_ssh_sessions_total",
+      "Total SSH sessions established, including the first session.",
+      "counter",
+      self.ssh_sessions_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_connect_failures",
+      "Consecutive SSH connection attempts that have failed since the last successful session.",
+      "gauge",
+      self.ssh_connect_failures.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
       "sshproxy_ssh_poisoned_destinations",
       "Destinations currently blocked locally because they crashed the SSH session (non-UTF-8 rejection reason).",
       "gauge",
@@ -390,15 +404,46 @@ pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>, mut shutdown: w
         let metrics = metrics.clone();
         tasks.spawn(async move {
           let _permit = permit;
-          let service = service_fn(move |_req: Request<body::Incoming>| {
+          let service = service_fn(move |req: Request<body::Incoming>| {
             let metrics = metrics.clone();
             async move {
-              Ok::<_, hyper::Error>(
-                Response::builder()
+              let response = match (req.method(), req.uri().path()) {
+                (&hyper::Method::GET, "/healthz") => Response::builder()
+                  .status(hyper::StatusCode::OK)
+                  .header("Content-Type", "text/plain; charset=utf-8")
+                  .body(Full::new(Bytes::from_static(b"ok\n")))
+                  .unwrap(),
+                (&hyper::Method::GET, "/readyz") => {
+                  if metrics.snapshot().ssh_up {
+                    Response::builder()
+                      .status(hyper::StatusCode::OK)
+                      .header("Content-Type", "text/plain; charset=utf-8")
+                      .body(Full::new(Bytes::from_static(b"ready\n")))
+                      .unwrap()
+                  } else {
+                    Response::builder()
+                      .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
+                      .header("Content-Type", "text/plain; charset=utf-8")
+                      .body(Full::new(Bytes::from_static(b"SSH session unavailable\n")))
+                      .unwrap()
+                  }
+                }
+                (&hyper::Method::GET, "/metrics") => Response::builder()
+                  .status(hyper::StatusCode::OK)
                   .header("Content-Type", "text/plain; version=0.0.4")
                   .body(Full::new(Bytes::from(metrics.render())))
                   .unwrap(),
-              )
+                (&hyper::Method::GET, _) => Response::builder()
+                  .status(hyper::StatusCode::NOT_FOUND)
+                  .body(Full::new(Bytes::from_static(b"not found\n")))
+                  .unwrap(),
+                _ => Response::builder()
+                  .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                  .header("Allow", "GET")
+                  .body(Full::new(Bytes::from_static(b"method not allowed\n")))
+                  .unwrap(),
+              };
+              Ok::<_, hyper::Error>(response)
             }
           });
           let mut builder = Builder::new();
@@ -429,5 +474,82 @@ pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>, mut shutdown: w
     if let Err(error) = result {
       log::error!("metrics connection task failed during shutdown: {error}");
     }
+  }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+  use super::*;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::sync::watch;
+
+  async fn start_metrics_server(
+    metrics: Arc<Metrics>,
+  ) -> (std::net::SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(serve(listener, metrics, shutdown_rx));
+    (addr, shutdown_tx, server)
+  }
+
+  async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+      .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
+      .await
+      .unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+      .await
+      .expect("metrics endpoint should respond")
+      .unwrap();
+    response
+  }
+
+  async fn stop(shutdown: watch::Sender<bool>, server: tokio::task::JoinHandle<()>) {
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+      .await
+      .expect("metrics endpoint should stop")
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn health_is_live_while_readiness_tracks_the_ssh_session() {
+    let metrics = Metrics::new();
+    let (addr, shutdown, server) = start_metrics_server(metrics.clone()).await;
+
+    let health = get(addr, "/healthz").await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.ends_with("ok\n"), "{health}");
+
+    let not_ready = get(addr, "/readyz").await;
+    assert!(not_ready.starts_with("HTTP/1.1 503"), "{not_ready}");
+    assert!(not_ready.ends_with("SSH session unavailable\n"), "{not_ready}");
+
+    metrics.record_ssh_established();
+    let ready = get(addr, "/readyz").await;
+    assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+    assert!(ready.ends_with("ready\n"), "{ready}");
+
+    stop(shutdown, server).await;
+  }
+
+  #[tokio::test]
+  async fn metrics_path_exports_prometheus_text_and_unknown_paths_are_not_found() {
+    let metrics = Metrics::new();
+    metrics.record_ssh_connect_failed(3);
+    let (addr, shutdown, server) = start_metrics_server(metrics).await;
+
+    let response = get(addr, "/metrics").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("sshproxy_ssh_connect_failures 3"), "{response}");
+    assert!(response.contains("sshproxy_ssh_sessions_total 0"), "{response}");
+
+    let missing = get(addr, "/unknown").await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+    stop(shutdown, server).await;
   }
 }

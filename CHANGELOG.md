@@ -2,7 +2,7 @@
 
 ### Added
 - Production readiness acceptance matrix covering security, fault recovery, capacity, real OpenSSH integration, operations, and release verification.
-- Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard, a cross-protocol shared-connection-limit/permit-release regression test, and Dependabot update checks.
+- Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard, a cross-protocol shared-connection-limit/permit-release regression test, process-level SIGINT/SIGTERM drain smoke tests, liveness/readiness endpoints, Prometheus alert rules, a hardened systemd unit, deployment/rollback guidance, a concurrent SOCKS5 load-test harness, systemd deployment and Prometheus alert examples, and Dependabot update checks.
 
 # Changelog
 

@@ -1,0 +1,40 @@
+[Unit]
+Description=sshproxy SSH-tunneled HTTP CONNECT and SOCKS5 proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sshproxy
+Group=sshproxy
+UMask=0077
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/sshproxy -c /etc/sshproxy/config.yml --no-ui --log-format systemd
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=35s
+LimitNOFILE=65536
+TasksMax=4096
+MemoryMax=768M
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

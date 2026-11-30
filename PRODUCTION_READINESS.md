@@ -33,7 +33,7 @@ Last reviewed: 2026-11-30. Reviewed revision: `d357b2ce36478971ec5f8ec8052a6ad1e
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
 | SSH transport loss during active tunnels | Partial | Unit-level session invalidation coverage exists. Add deterministic integration fault injection for an SSH server that drops/restarts the transport while multiple tunnels are active. |
-| SIGINT/SIGTERM and graceful drain | Partial | Main process has a 30-second drain deadline. Add process-level tests for signal delivery, exit status, listener closure, active connection drain and forced deadline behavior. |
+| SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
 | Reconnect storm / repeated server restart | Open | Test repeated SSH daemon stop/start and verify bounded backoff, no task/FD leak, and eventual recovery. |
 
 ## P0 — Capacity and resource bounds
@@ -43,13 +43,15 @@ Last reviewed: 2026-11-30. Reviewed revision: `d357b2ce36478971ec5f8ec8052a6ad1e
 | Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. The 1024+ load profile remains open below. |
 | Overflow-safe startup buffer budget guard | Verified | Startup rejects multiplication overflow and any `max_connections × buffer_size × 2` budget above 512 MiB; unit tests cover default, exact boundary and overflow. |
 | Measured runtime memory at load | Open | Measure actual RSS under 1024 and 2048 active tunnels; include runtime overhead, SSH channel buffers and task stacks. |
-| High-concurrency throughput | Open | Run the reproducible load profile below on a dedicated host; record throughput, p50/p95/p99 latency, errors, CPU, RSS and open FDs. |
+| High-concurrency throughput | Partial | Added `scripts/stress-socks5.py` to exercise concurrent SOCKS5 CONNECT/echo tunnels and report latency, throughput, RSS, CPU and FD counts. Execute 1024/2048 connection profiles against a dedicated OpenSSH/echo environment and record results. |
 | File descriptor exhaustion and recovery | Open | Run with a deliberately low `ulimit -n`, verify controlled accept failures and recovery without a busy loop or process crash. |
 
 ### Capacity test profile
 
 Run against a dedicated OpenSSH test server and a deterministic echo/upstream service; do not
-run an uncontrolled load against production systems.
+run an uncontrolled load against production systems. The current development box has no
+`sshd`, Docker or Podman runtime, so only the harness itself has been exercised against a
+local mock SOCKS5 echo server; the real SSH load profile remains unverified.
 
 1. Baseline: 1, 32, 256, 1024 concurrent tunnels; repeat at 2048 if host limits allow.
 2. Workload: bidirectional streams, 1 MiB and 64 MiB transfers, plus short-lived CONNECTs.
@@ -75,11 +77,11 @@ run an uncontrolled load against production systems.
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
-| Prometheus metrics | Partial | `/metrics` exports uptime, RSS, SSH session/reconnect, connection, byte and failure metrics. Add alert rules and verify Prometheus parses them. |
-| Liveness/readiness endpoints | Open | Define semantics separately: liveness means process/event loop is alive; readiness means listeners are serving and SSH state is acceptable for the intended deployment. Do not equate temporary SSH reconnect with process death. |
-| systemd unit and hardening | Open | Add service example with dedicated unprivileged user, `NoNewPrivileges`, filesystem restrictions, restart policy, environment file guidance and graceful SIGTERM. Validate with `systemd-analyze verify` on systemd host. |
+| Prometheus metrics and alerts | Partial | `/metrics` exports uptime, RSS, SSH session/reconnect, connection, byte and failure metrics; added rules for target down, SSH outage/reconnect, tunnel failures, memory and poisoned destinations. `promtool` is not installed in the current environment; validate rules and alert delivery in a representative Prometheus stack. |
+| Liveness/readiness endpoints | Verified (metrics listener) | `GET /healthz` is process-service liveness and remains 200 during SSH reconnect; `GET /readyz` returns 503 until the SSH session is established. Endpoints are only available when the optional metrics listener is enabled. Loopback-only deployment is documented. |
+| systemd unit and hardening | Partial | Added an unprivileged, hardened unit with filesystem/kernel restrictions, resource limits, restart policy and a 35-second stop timeout. Validate with `systemd-analyze verify` and exercise under an actual systemd host. |
 | Log operations | Partial | `--log-format systemd` exists. Document journald retention, rate limits, and secret-safe diagnostics. |
-| Upgrade and rollback | Open | Document config backup, binary replacement, restart verification, version pinning and rollback to previous artifact. Exercise on a disposable VM. |
+| Upgrade and rollback | Partial | Documented version pinning, checksum verification, atomic replacement, config backup, smoke checks and binary/config rollback. Exercise on a disposable VM. |
 
 ## P1 — Release and platform verification
 
@@ -106,6 +108,17 @@ The audit script accepts only the single unmaintained, wasm32-only transitive de
 It fails on all known vulnerabilities, other advisory warnings, or if chrono appears in any
 native release target graph. Re-check the dependency path whenever `russh` / `russh-util`
 is upgraded.
+
+## Evidence from this hardening iteration
+
+- Debug and Release test suites: **100 passed, 0 failed**.
+- Clippy with `-D warnings`, rustfmt check, dependency audit script, and release build: passed.
+- Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
+- Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. This does not substitute for a 1024/2048 load run.
+- SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
+- systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
+- Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
+- Real OpenSSH, jump-host, authentication-failure, host-key-mismatch and network-fault scenarios: blocked because this environment has no `sshd` or container runtime.
 
 ## Production sign-off
 

@@ -1,0 +1,11 @@
+# Merge these entries into the Prometheus server configuration.
+rule_files:
+  - /etc/prometheus/rules/sshproxy-alerts.yml
+
+scrape_configs:
+  - job_name: sshproxy
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - 127.0.0.1:9090

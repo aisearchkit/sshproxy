@@ -1,0 +1,69 @@
+groups:
+  - name: sshproxy
+    rules:
+      - alert: SSHProxyScrapeTargetDown
+        expr: up{job="sshproxy"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "sshproxy metrics endpoint is unavailable"
+          description: "Prometheus has been unable to scrape sshproxy for more than one minute."
+
+      - alert: SSHProxySSHSessionUnavailable
+        expr: sshproxy_ssh_session_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sshproxy has no established SSH session"
+          description: "The proxy process is alive, but its SSH transport has been unavailable for more than two minutes."
+
+      - alert: SSHProxySSHConnectFailures
+        expr: sshproxy_ssh_connect_failures >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sshproxy SSH reconnect attempts keep failing"
+          description: "At least three consecutive SSH connection attempts have failed. Check reachability, authentication and host-key pinning."
+
+      - alert: SSHProxyReconnectStorm
+        expr: increase(sshproxy_ssh_reconnects_total[10m]) >= 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sshproxy is reconnecting frequently"
+          description: "At least five SSH sessions were re-established in ten minutes. Investigate network stability and sshd logs."
+
+      - alert: SSHProxyTunnelFailuresElevated
+        expr: |
+          sum(increase(sshproxy_http_connect_failures_total[5m]))
+          + sum(increase(sshproxy_socks5_connect_failures_total[5m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sshproxy has at least ten tunnel failures in five minutes"
+          description: "Review destination reachability, SSH session state and the HTTP/SOCKS5 failure counters."
+
+      # Default service example sets MemoryMax=768M; tune this threshold to the
+      # actual service memory budget and the configured proxy buffer cap.
+      - alert: SSHProxyMemoryUsageHigh
+        expr: sshproxy_process_resident_memory_bytes > 629145600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sshproxy resident memory exceeds 600 MiB"
+          description: "Resident memory is approaching the example systemd MemoryMax limit."
+
+      - alert: SSHProxyPoisonedDestinationsPresent
+        expr: sshproxy_ssh_poisoned_destinations > 0
+        for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "sshproxy has destinations in local cooldown"
+          description: "One or more destinations remain locally blocked after an SSH channel-open protocol failure."

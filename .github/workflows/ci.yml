@@ -38,3 +38,6 @@ jobs:
 
       - name: build (debug)
         run: cargo build --locked
+
+      - name: Process signal and graceful-drain smoke test
+        run: scripts/test-signal-shutdown.sh
