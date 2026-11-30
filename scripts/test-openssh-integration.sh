@@ -28,7 +28,11 @@ cleanup() {
   root_cmd userdel "$ssh_user" 2>/dev/null || true
   [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
   wait 2>/dev/null || true
-  rm -rf "$work"
+  if [[ "${KEEP_TEST_ARTIFACTS:-0}" == 1 ]]; then
+    echo "integration artifacts retained at $work" >&2
+  else
+    rm -rf "$work"
+  fi
 }
 trap cleanup EXIT
 
@@ -271,6 +275,29 @@ cat "$work/channel-open-under-load.log"
 session_count="$(grep -c 'Established SSH session' "$log" || true)"
 [[ "$session_count" == 1 ]] || { echo "expected exactly one SSH session during channel-open load test, found ${session_count}" >&2; exit 1; }
 echo "PASS: all channel-open load phases used one unchanged SSH session"
+for diagnostic in russh_channel_open_enqueue russh_channel_open_dispatch russh_channel_window_credit_blocked; do
+  grep -q "$diagnostic" "$log" || { echo "missing expected russh diagnostic: $diagnostic" >&2; exit 1; }
+done
+stall_channel_id="$(python3 - "$log" "$channel_open_stall_port" <<'PYLOG'
+import re, sys
+log_path, port = sys.argv[1:]
+pattern = re.compile(r"russh_channel_open_dispatch .*channel_id=(\d+) destination=127\.0\.0\.1:" + re.escape(port) + r"\b")
+for line in open(log_path, errors="replace"):
+    match = pattern.search(line)
+    if match:
+        print(match.group(1))
+        break
+PYLOG
+)"
+[[ -n "$stall_channel_id" ]] || { echo "could not correlate stalled destination to an SSH channel ID" >&2; exit 1; }
+grep -q "russh_channel_window_credit_blocked channel=${stall_channel_id} " "$log" || {
+  echo "stalled destination channel ${stall_channel_id} never exhausted SSH peer window credit" >&2
+  exit 1
+}
+echo "PASS: russh enqueue, dispatch and peer-window exhaustion observed on stalled channel ${stall_channel_id}"
+echo "russh internal observations: pending_data gate activations=$(grep -c 'russh_session_flow_gate .*has_any_pending_data=true' "$log" || true), channel-data queue waits >=1ms=$(grep -c 'russh_channel_data_queue_wait' "$log" || true), ordinary queue full samples=$(grep -c 'queue_occupancy_before=10' "$log" || true)"
+echo "russh Session diagnostic samples:"
+grep -E 'russh_channel_open_(enqueue|dispatch)|russh_session_(flow_gate|pending_data_cleared)|russh_channel_window_credit_(blocked|wait)|russh_channel_data_queue_wait' "$log" | head -40 || true
 
 # Exercise real, simultaneously open SSH direct-tcpip channels at the requested scale.
 for count in 1024 2048; do

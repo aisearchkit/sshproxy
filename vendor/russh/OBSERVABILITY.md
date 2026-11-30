@@ -1,0 +1,27 @@
+# Local observability patch
+
+This directory vendors the exact `russh 0.65.4` crate selected by `Cargo.lock`.
+The original crates.io package checksum was
+`569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7`.
+
+The source changes add opt-in debug diagnostics for the client Session's
+`direct-tcpip` channel-open path and its actual async channel writer:
+
+- Handle sender bounded-queue capacity wait and occupancy;
+- time from successful enqueue to Session dispatch, correlated by a caller ID;
+- ordinary, priority, and inbound channel-data queue depths;
+- the exact `has_any_pending_data` gate, including queued channel count and
+  remaining payload bytes, plus duration of each blocked interval;
+- entry into SSH peer-window exhaustion and completion of waits of at least 1 ms;
+- waits of at least 1 ms for capacity in the bounded inbound channel-data queue.
+
+`channel_open_direct_tcpip_with_diagnostics` carries a caller-provided local
+identifier through the Handle queue. It is only used in debug log messages and
+is never serialized into SSH packets. The original public
+`channel_open_direct_tcpip` API remains available and keeps its behavior.
+
+No queue priority, queue capacity, drain batch size, select branch, flow-control
+rule, window accounting, or wire-protocol behavior is changed. The patch must
+remain limited to measurement. When upgrading russh, rebase these diagnostics
+onto the new upstream source and re-run the real-OpenSSH load/backpressure
+regression before changing the pinned version.

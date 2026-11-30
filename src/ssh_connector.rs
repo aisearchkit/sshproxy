@@ -1471,11 +1471,12 @@ async fn open_channel(
     );
     let result = generation
       .handle
-      .channel_open_direct_tcpip(
+      .channel_open_direct_tcpip_with_diagnostics(
         dst.host.to_string(),
         dst.port.into(),
         src.ip().to_string(),
         src.port().into(),
+        format!("trace-{}-open-{}", context.trace_id, context.open_id),
       )
       .await;
     let open_elapsed = submitted_at.elapsed();
