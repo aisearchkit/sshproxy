@@ -473,7 +473,18 @@ impl PendingOpens {
   }
 
   fn mark_answered(&self, dst: &InetAddr) {
-    self.with_state_mut(dst, |state| state.timed_out = false);
+    // A destination may have several opens in flight when the first one times
+    // out. Do not clear the circuit-breaker flag when just one of those opens
+    // answers: the other timed-out requests are still running remotely. The
+    // current request is still counted here (its OpenSlot is dropped after this
+    // method), so `in_flight == 1` means this answer drains the final outstanding
+    // request. OpenSlot::drop then removes the entry before another request can
+    // be admitted.
+    self.with_state_mut(dst, |state| {
+      if state.in_flight <= 1 {
+        state.timed_out = false;
+      }
+    });
   }
 }
 
@@ -1788,6 +1799,27 @@ mod pending_open_tests {
     pending.mark_answered(&a);
     let second = pending.acquire(&a).expect("answered, so allowed again");
     drop((first, second));
+  }
+
+  #[test]
+  fn one_late_answer_does_not_unblock_other_timed_out_opens() {
+    let pending = Arc::new(PendingOpens::default());
+    let a = dst("a.example");
+    let first = pending.acquire(&a).unwrap();
+    let second = pending.acquire(&a).unwrap();
+
+    pending.mark_timed_out(&a);
+    assert_eq!(pending.acquire(&a).err(), Some(ConnectError::Suspended));
+
+    // The first remote connect completes, but the second is still outstanding.
+    pending.mark_answered(&a);
+    drop(first);
+    assert_eq!(pending.acquire(&a).err(), Some(ConnectError::Suspended));
+
+    // Only the final outstanding open's answer releases the destination.
+    pending.mark_answered(&a);
+    drop(second);
+    assert!(pending.acquire(&a).is_ok());
   }
 
   #[test]
