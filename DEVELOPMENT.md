@@ -122,9 +122,20 @@ Keep commits reviewable and avoid committing build output, local configuration, 
 
 ### Real OpenSSH integration tests
 
-On Linux, install `openssh-server`, ensure `/run/sshd` exists, provide passwordless `sudo` (the harness creates and removes a disposable test account and runs sshd as root), and build the debug binary,
-then run `scripts/test-openssh-integration.sh`. The CI job provisions disposable local
-sshd instances and generated test keys to verify direct public-key authentication, pinned
-host keys, SOCKS5 forwarding, recovery after an sshd restart, two-hop jump-host forwarding,
-rejection of mismatched target and jump-host keys, and rejection of an unauthorized client key. The test
-uses only loopback listeners and temporary credentials; it does not contact external hosts.
+On Linux, install `openssh-server` and `iproute2`, ensure `/run/sshd` exists, provide passwordless
+`sudo` (the harness creates and removes a disposable test account and runs sshd as root), and
+build the debug binary, then run `scripts/test-openssh-integration.sh`. The harness uses only
+loopback listeners and temporary credentials; it does not contact external hosts. It verifies
+real TLS application payloads and TLS close_notify over SOCKS5 -> SSH -> TCP, distinguishes
+abrupt TCP FIN/RST, shapes loopback traffic with `tc netem` when `CAP_NET_ADMIN` is available,
+repeats three active-tunnel sshd restart cycles with FD checks, and kills/restarts the Jump Host
+while 16 end-to-end tunnels are active. It also retains direct authentication, host-key pin,
+1024/2048 tunnel load, two-hop forwarding, mismatch and invalid-key coverage. The TLS script is
+`scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
+
+SSH channel-open diagnostics correlate each request by a monotonically increasing ID. Debug
+logs distinguish proxy request admission, russh API submission, eventual server response, and
+late responses after the caller timed out. The Prometheus endpoint exports `sshproxy_ssh_channel_open_*`
+metrics: in-flight, started, confirmed, rejected, transport errors, proxy timeouts, late responses,
+and a round-trip duration histogram. The duration starts immediately before submitting the
+request to russh; it is not a packet-capture timestamp for the SSH wire write.

@@ -1,9 +1,12 @@
 ## [Unreleased]
 
 ### Added
+- Instrument SSH channel-open submission/round-trip time, per-destination in-flight count, outstanding gauge, timeouts, late responses, outcomes and Prometheus latency histogram buckets.
+- Add real TLS-over-SOCKS5/SSH integration coverage for exact 1 KiB/64 KiB/1 MiB payloads, 24 concurrent TLS tunnels, bidirectional close_notify, TCP FIN without close_notify and TCP RST.
+- Inject loopback delay/jitter/packet loss with `tc netem`; exercise active tunnels through three repeated SSH daemon restart cycles and a separate active Jump Host outage/recovery.
 - Raise the bounded outstanding SSH channel-open limit from 1024 to 4096 after real 2048-tunnel load exposed the previous cap; the higher cap remains finite.
 - Real OpenSSH fault injection for 32 active tunnels during abrupt sshd loss, automatic reconnect, and 1024/2048 simultaneous tunnel load with peak FD/RSS sampling.
-- A disposable OpenSSH integration harness in CI covering public-key authentication, pinned host keys, direct SOCKS5 forwarding, sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host key-mismatch rejection, and unauthorized client-key rejection.
+- A disposable OpenSSH integration harness in CI covering public-key authentication, pinned host keys, direct SOCKS5 forwarding, repeated sshd restart/reconnect with FD checks, active Jump Host loss/recovery, TLS fault cases under `tc netem`, two-hop jump-host forwarding, target and jump-host key-mismatch rejection, and unauthorized client-key rejection. CI installs `iproute2`; the harness reports an explicit skip if the runner lacks network-administration capability.
 - Production readiness acceptance matrix covering security, fault recovery, capacity, real OpenSSH integration, operations, and release verification.
 - Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard, a cross-protocol shared-connection-limit/permit-release regression test, process-level SIGINT/SIGTERM drain smoke tests, liveness/readiness endpoints, Prometheus alert rules, a hardened systemd unit, deployment/rollback guidance, a concurrent SOCKS5 load-test harness, systemd deployment and Prometheus alert examples, and Dependabot update checks.
 

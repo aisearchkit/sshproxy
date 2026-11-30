@@ -42,11 +42,16 @@ jobs:
       - name: Install OpenSSH server for integration tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes openssh-server
+          sudo apt-get install --yes openssh-server iproute2
           sudo install -d -m 755 /run/sshd
+
+      - name: Validate integration harness syntax
+        run: |
+          bash -n scripts/*.sh
+          python3 -m py_compile scripts/*.py
 
       - name: Process signal and graceful-drain smoke test
         run: scripts/test-signal-shutdown.sh
 
-      - name: Real OpenSSH fault injection and 1024/2048 tunnel load tests
+      - name: Real OpenSSH, TLS, netem, reconnect and 1024/2048 load fault injection
         run: scripts/test-openssh-integration.sh

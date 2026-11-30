@@ -16,11 +16,13 @@ chmod 755 "$work"
 proxy_pid=""
 sshd_pids=()
 echo_pid=""
+netem_active=0
 ssh_user="sshproxy-it-$$"
 root_cmd() {
   if [[ "$EUID" -eq 0 ]]; then "$@"; else sudo -n "$@"; fi
 }
 cleanup() {
+  if [[ "$netem_active" -eq 1 ]]; then root_cmd tc qdisc del dev lo root 2>/dev/null || true; fi
   [[ -n "$proxy_pid" ]] && kill -KILL "$proxy_pid" 2>/dev/null || true
   for pid in "${sshd_pids[@]}"; do root_cmd kill "$pid" 2>/dev/null || true; done
   root_cmd userdel "$ssh_user" 2>/dev/null || true
@@ -203,6 +205,26 @@ wait_log "$log" 'Established SSH session #1' 'direct SSH session'
 probe_socks
 echo "PASS: direct OpenSSH public-key authentication, host-key pin and SOCKS5 tunnel"
 
+# Real TLS application data over SOCKS5 -> SSH -> TCP. This distinguishes a
+# correct TLS close_notify from an abrupt TCP FIN/RST and verifies byte-for-byte
+# delivery at 1 KiB, 64 KiB, 1 MiB and across concurrent channels.
+tls_port="$(free_port)"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/tls.key" -out "$work/tls.crt" \
+  -subj '/CN=localhost' -days 1 >/dev/null 2>&1
+if command -v tc >/dev/null 2>&1 && root_cmd tc qdisc add dev lo root netem delay 40ms 10ms loss 0.5%; then
+  netem_active=1
+  echo "RUN: tc netem delay 40ms +/-10ms, packet loss 0.5% on loopback"
+  python3 "$repo_root/scripts/test-tls-tunnel.py" --proxy-port "$socks_port" --target-port "$tls_port" \
+    --cert "$work/tls.crt" --key "$work/tls.key"
+  root_cmd tc qdisc del dev lo root
+  netem_active=0
+  echo "PASS: TLS tunnel tests under tc netem delay/jitter/loss"
+else
+  echo "SKIP: tc netem unavailable or CAP_NET_ADMIN denied; running TLS tests without packet shaping"
+  python3 "$repo_root/scripts/test-tls-tunnel.py" --proxy-port "$socks_port" --target-port "$tls_port" \
+    --cert "$work/tls.crt" --key "$work/tls.key"
+fi
+
 # Exercise real, simultaneously open SSH direct-tcpip channels at the requested scale.
 for count in 1024 2048; do
   echo "Running ${count}-concurrent real SSH tunnel load test..."
@@ -229,14 +251,43 @@ root_cmd pkill -KILL -u "$ssh_user" sshd 2>/dev/null || true
 root_cmd kill -KILL "${sshd_pids[0]}"
 if ! wait "$active_pid"; then cat "$work/active-drop.log" >&2; exit 1; fi
 cat "$work/active-drop.log"
-for _ in $(seq 1 100); do
-  root_cmd kill -0 "${sshd_pids[0]}" 2>/dev/null || break
-  sleep .05
-done
 start_sshd direct-restarted "$ssh_port_1" "$work/host_key_1"
-wait_log "$log" 'Established SSH session #2' 'SSH reconnect after server restart'
+wait_log "$log" 'Established SSH session #2' 'SSH reconnect after initial server restart'
 probe_socks
-echo "PASS: SSH server restart and automatic session recovery"
+echo "PASS: initial SSH server restart and automatic session recovery"
+
+# Repeat abrupt server loss/restart while active channels exist. The reconnect
+# storm must settle after each cycle and the proxy's descriptor count must return
+# close to its pre-fault baseline rather than growing with every generation.
+fd_baseline="$(find "/proc/${proxy_pid}/fd" -maxdepth 1 -type l 2>/dev/null | wc -l)"
+for round in 1 2 3; do
+  ready_file="$work/restart-${round}-ready"
+  python3 "$repo_root/scripts/test-active-tunnel-drop.py" \
+    --proxy-port "$socks_port" --target-port "$echo_port" \
+    --connections 8 --timeout 15 --ready-file "$ready_file" >"$work/restart-${round}.log" 2>&1 &
+  active_pid=$!
+  for _ in $(seq 1 200); do
+    [[ -s "$ready_file" ]] && break
+    kill -0 "$active_pid" 2>/dev/null || { cat "$work/restart-${round}.log" >&2; exit 1; }
+    sleep .05
+  done
+  [[ -s "$ready_file" ]] || { echo "restart round ${round}: active tunnel setup timed out" >&2; exit 1; }
+  root_cmd pkill -KILL -u "$ssh_user" sshd 2>/dev/null || true
+  root_cmd kill -KILL "${sshd_pids[-1]}" 2>/dev/null || true
+  if ! wait "$active_pid"; then cat "$work/restart-${round}.log" >&2; exit 1; fi
+  start_sshd "direct-restarted-${round}" "$ssh_port_1" "$work/host_key_1"
+  expected_session=$((round + 2))
+  wait_log "$log" "Established SSH session #${expected_session}" "SSH reconnect round ${round}"
+  probe_socks
+  sleep 1
+  fd_now="$(find "/proc/${proxy_pid}/fd" -maxdepth 1 -type l 2>/dev/null | wc -l)"
+  echo "PASS: restart round ${round}/3 recovered; proxy FDs baseline=${fd_baseline}, current=${fd_now}"
+  if (( fd_now > fd_baseline + 24 )); then
+    echo "FD count grew after restart round ${round}: ${fd_baseline} -> ${fd_now}" >&2
+    exit 1
+  fi
+done
+echo "PASS: repeated SSH server restart storm recovered without FD growth"
 kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
 
 # Two independent sshd endpoints: the target is reachable only through the jump host.
@@ -246,6 +297,29 @@ RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$log" 2>&1 
 wait_log "$log" 'Established SSH session #1' 'jump-host SSH session'
 probe_socks
 echo "PASS: two-hop Jump Host authentication, both pinned host keys and end-to-end tunnel"
+
+# Keep established end-to-end tunnels active while the jump-host sshd is killed.
+# The target SSH session is carried inside a jump-host channel, so this validates
+# both the outer failure signal and complete connector generation replacement.
+jump_ready="$work/jump-active-ready"
+python3 "$repo_root/scripts/test-active-tunnel-drop.py" \
+  --proxy-port "$socks_port" --target-port "$echo_port" \
+  --connections 16 --timeout 15 --ready-file "$jump_ready" >"$work/jump-active-drop.log" 2>&1 &
+active_pid=$!
+for _ in $(seq 1 200); do
+  [[ -s "$jump_ready" ]] && break
+  kill -0 "$active_pid" 2>/dev/null || { cat "$work/jump-active-drop.log" >&2; exit 1; }
+  sleep .05
+done
+[[ -s "$jump_ready" ]] || { echo 'jump-host active tunnel setup timed out' >&2; exit 1; }
+root_cmd pkill -KILL -u "$ssh_user" sshd 2>/dev/null || true
+root_cmd kill -KILL "${sshd_pids[-1]}" 2>/dev/null || true
+if ! wait "$active_pid"; then cat "$work/jump-active-drop.log" >&2; exit 1; fi
+cat "$work/jump-active-drop.log"
+start_sshd jump-restarted "$ssh_port_1" "$work/host_key_1"
+wait_log "$log" 'Established SSH session #2' 'reconnect after jump-host restart'
+probe_socks
+echo "PASS: active Jump Host tunnels dropped and new end-to-end tunnels recovered"
 kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
 
 # A valid server presenting a different key must never establish a session.

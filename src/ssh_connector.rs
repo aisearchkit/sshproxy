@@ -26,6 +26,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::ops::DerefMut;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -47,6 +48,7 @@ use crate::async_close::AsyncClose;
 use crate::connector::{self, ConnectError};
 use crate::inet_addr::InetAddr;
 use crate::log_throttle::{ALWAYS_LOG_FIRST_N, LogThrottle, human_duration};
+use crate::metrics::ChannelOpenOutcome;
 
 #[derive(Clone)]
 pub struct Config {
@@ -410,6 +412,7 @@ pub struct Connector {
 // outstanding opens if a remote sshd stops answering.
 const MAX_PENDING_OPEN_REQUESTS: usize = 4096;
 const _: () = assert!(MAX_PENDING_OPEN_REQUESTS >= 2048);
+static CHANNEL_OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct PendingOpenState {
@@ -466,6 +469,10 @@ impl PendingOpens {
       pending: self.clone(),
       dst: dst.clone(),
     })
+  }
+
+  fn in_flight_for(&self, dst: &InetAddr) -> u32 {
+    self.state.lock().unwrap().map.get(dst).map_or(0, |open| open.in_flight)
   }
 
   fn mark_timed_out(&self, dst: &InetAddr) {
@@ -1323,7 +1330,29 @@ impl Connector {
       last_session_id = Some(generation.id);
 
       let slot = self.pending_opens.acquire(dst)?;
-      match open_channel(&generation, slot, dst, src, deadline).await {
+      let admitted_at = Instant::now();
+      let open_id = CHANNEL_OPEN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+      let same_destination_in_flight = self.pending_opens.in_flight_for(dst);
+      log::debug!(
+        "SSH channel-open #{open_id} admitted for {dst} on session #{} after {}; same-destination in-flight={same_destination_in_flight}",
+        generation.id,
+        human_duration(admitted_at.duration_since(started))
+      );
+      match open_channel(
+        &generation,
+        slot,
+        dst,
+        src,
+        deadline,
+        OpenContext {
+          proxy_started_at: started,
+          admitted_at,
+          open_id,
+          metrics: self.metrics.clone(),
+        },
+      )
+      .await
+      {
         Ok(channel) => {
           return Ok(ChannelConn::new(
             generation.subscribe_invalidated(),
@@ -1333,6 +1362,7 @@ impl Connector {
         }
         Err(OpenError::Rejected(reason)) => return Err(ConnectError::Rejected { reason }),
         Err(OpenError::Timeout) => {
+          self.metrics.record_ssh_channel_open_timed_out();
           self.pending_opens.mark_timed_out(dst);
           log::debug!(
             "Channel open to {dst} got no answer after {}; SSH session #{} is still up, not reconnecting",
@@ -1381,6 +1411,13 @@ enum OpenError {
   SessionGone(String),
 }
 
+struct OpenContext {
+  proxy_started_at: Instant,
+  admitted_at: Instant,
+  open_id: u64,
+  metrics: Arc<crate::metrics::Metrics>,
+}
+
 /// Opens a `direct-tcpip` channel on `generation`'s SSH session, spawned onto its own
 /// task so that if we give up waiting (timeout, or the caller drops this future), the
 /// open request still runs to completion and we can close whatever channel it
@@ -1391,6 +1428,7 @@ async fn open_channel(
   dst: &InetAddr,
   src: &SocketAddr,
   deadline: Instant,
+  context: OpenContext,
 ) -> Result<russh::Channel<russh::client::Msg>, OpenError> {
   // `Handle` itself isn't `Clone`, so we clone the surrounding `Arc<HandleGeneration>`
   // and call through that instead.
@@ -1398,9 +1436,18 @@ async fn open_channel(
   let dst = dst.clone();
   let src = *src;
   let (tx, rx) = tokio::sync::oneshot::channel::<ConnResult>();
-  let requested_at = Instant::now();
   tokio::spawn(async move {
     let slot = slot; // released only once the server has answered (or the session died)
+    let submitted_at = Instant::now();
+    context.metrics.record_ssh_channel_open_started();
+    log::debug!(
+      "SSH channel-open #{} submitted for {dst} on session #{} after {} ({} since proxy request); same-destination in-flight={}",
+      context.open_id,
+      generation.id,
+      human_duration(submitted_at.duration_since(context.admitted_at)),
+      human_duration(submitted_at.duration_since(context.proxy_started_at)),
+      slot.pending.in_flight_for(&slot.dst)
+    );
     let result = generation
       .handle
       .channel_open_direct_tcpip(
@@ -1410,22 +1457,43 @@ async fn open_channel(
         src.port().into(),
       )
       .await;
+    let open_elapsed = submitted_at.elapsed();
+    let (result_label, outcome) = match &result {
+      Ok(_) => ("confirmed", ChannelOpenOutcome::Confirmed),
+      Err(russh::Error::ChannelOpenFailure(_)) => ("rejected", ChannelOpenOutcome::Rejected),
+      Err(_) => ("transport-error", ChannelOpenOutcome::Error),
+    };
+    context.metrics.record_ssh_channel_open_finished(open_elapsed, outcome);
+    log::debug!(
+      "SSH channel-open #{} {result_label} for {dst} on session #{} after {}; total since proxy request={}",
+      context.open_id,
+      generation.id,
+      human_duration(open_elapsed),
+      human_duration(context.proxy_started_at.elapsed())
+    );
     if matches!(&result, Ok(_) | Err(russh::Error::ChannelOpenFailure(_))) {
       // The server did answer (open or refusal), however late: the destination is
       // not stuck any more.
       slot.pending.mark_answered(&slot.dst);
     }
-    if let Err(result) = tx.send(result)
-      && let Ok(channel) = result
-    {
-      // Answered after the caller had stopped waiting. Not worth a line of its own:
-      // the timeout that preceded it was already reported (and says "or just slow").
-      log::debug!(
-        "{}: the SSH server opened the connection after {}, but nobody was waiting any more",
-        slot.dst,
-        human_duration(requested_at.elapsed())
-      );
-      let _ = channel.close().await;
+    if let Err(result) = tx.send(result) {
+      context.metrics.record_ssh_channel_open_late_response();
+      if let Ok(channel) = result {
+        log::debug!(
+          "SSH channel-open #{} for {} was confirmed after {}; nobody was waiting any more",
+          context.open_id,
+          slot.dst,
+          human_duration(submitted_at.elapsed())
+        );
+        let _ = channel.close().await;
+      } else {
+        log::debug!(
+          "SSH channel-open #{} for {} received a late response after the proxy caller timed out ({})",
+          context.open_id,
+          slot.dst,
+          human_duration(submitted_at.elapsed())
+        );
+      }
     }
   });
 

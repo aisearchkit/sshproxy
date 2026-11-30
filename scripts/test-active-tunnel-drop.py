@@ -18,30 +18,34 @@ def exact(sock: socket.socket, size: int) -> bytes:
 
 
 def open_tunnel(proxy_host: str, proxy_port: int, target_host: str, target_port: int, index: int):
-    sock = socket.create_connection((proxy_host, proxy_port), timeout=10)
-    sock.settimeout(10)
-    sock.sendall(b"\x05\x01\x00")
-    if exact(sock, 2) != b"\x05\x00":
-        raise RuntimeError("SOCKS5 no-auth negotiation failed")
-    octets = bytes(map(int, target_host.split(".")))
-    if len(octets) != 4:
-        raise ValueError("target host must be IPv4")
-    sock.sendall(b"\x05\x01\x00\x01" + octets + target_port.to_bytes(2, "big"))
-    reply = exact(sock, 4)
-    if reply[1] != 0:
-        raise RuntimeError(f"SOCKS5 CONNECT failed: reply={reply[1]}")
-    if reply[3] == 1:
-        exact(sock, 6)
-    elif reply[3] == 4:
-        exact(sock, 18)
-    elif reply[3] == 3:
-        exact(sock, exact(sock, 1)[0] + 2)
-    payload = f"active-ssh-tunnel-{index}".encode()
-    sock.sendall(payload)
-    if exact(sock, len(payload)) != payload:
-        raise RuntimeError("echo verification failed before fault injection")
-    sock.settimeout(None)
-    return sock
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=3)
+    sock.settimeout(3)
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        if exact(sock, 2) != b"\x05\x00":
+            raise RuntimeError("SOCKS5 no-auth negotiation failed")
+        octets = bytes(map(int, target_host.split(".")))
+        if len(octets) != 4:
+            raise ValueError("target host must be IPv4")
+        sock.sendall(b"\x05\x01\x00\x01" + octets + target_port.to_bytes(2, "big"))
+        reply = exact(sock, 4)
+        if reply[1] != 0:
+            raise RuntimeError(f"SOCKS5 CONNECT failed: reply={reply[1]}")
+        if reply[3] == 1:
+            exact(sock, 6)
+        elif reply[3] == 4:
+            exact(sock, 18)
+        elif reply[3] == 3:
+            exact(sock, exact(sock, 1)[0] + 2)
+        payload = f"active-ssh-tunnel-{index}".encode()
+        sock.sendall(payload)
+        if exact(sock, len(payload)) != payload:
+            raise RuntimeError("echo verification failed before fault injection")
+        sock.settimeout(None)
+        return sock
+    except Exception:
+        sock.close()
+        raise
 
 
 def main():
@@ -58,7 +62,23 @@ def main():
     sockets = []
     try:
         for index in range(args.connections):
-            sockets.append(open_tunnel(args.proxy_host, args.proxy_port, args.target_host, args.target_port, index))
+            last_error = None
+            for attempt in range(15):
+                try:
+                    sockets.append(open_tunnel(args.proxy_host, args.proxy_port, args.target_host, args.target_port, index))
+                    last_error = None
+                    break
+                except (RuntimeError, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    # A just-restarted SSH session can briefly still be draining
+                    # old channel-open state. Retry only an explicit SOCKS5
+                    # connection-refused reply; authentication/protocol failures
+                    # remain immediate test failures.
+                    if not isinstance(exc, TimeoutError) and "SOCKS5 CONNECT failed: reply=5" not in str(exc) and "SOCKS5 CONNECT failed: reply=6" not in str(exc):
+                        raise
+                    time.sleep(0.2)
+            if last_error is not None:
+                raise RuntimeError(f"could not establish active tunnel {index} after retry window: {last_error}")
         with open(args.ready_file, "w", encoding="utf-8") as ready_file:
             ready_file.write(str(len(sockets)))
         print(f"READY: {len(sockets)} active SSH-backed SOCKS5 tunnels", flush=True)

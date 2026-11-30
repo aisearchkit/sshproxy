@@ -32,9 +32,9 @@ Last reviewed: 2026-11-30. Reviewed revision: `f52295a6f0813dc2ae019d294eba9965c
 | Destination failure isolation | Verified | HTTP/SOCKS5 status mapping tests; destination refusal/timeout must not invalidate a healthy SSH session. |
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
-| SSH transport loss during active tunnels | Verified (local; CI pending) | The real OpenSSH harness holds 32 active SOCKS5 tunnels, kills the sshd processes, verifies every tunnel observes EOF/reset, restarts sshd, and verifies a replacement session carries a new tunnel. The expanded CI run is pending. |
+| SSH transport loss during active tunnels | Verified (local; CI pending) | The real OpenSSH harness holds 32 active SOCKS5 tunnels, kills the sshd processes, verifies every tunnel observes EOF/reset, restarts sshd, and verifies a replacement session carries a new tunnel. |
 | SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
-| Reconnect storm / repeated server restart | Partial | The new OpenSSH CI harness stops and restarts a daemon once and verifies a replacement session plus a successful tunnel. Repeated restart storms and task/FD leak measurements remain open. |
+| Reconnect storm / repeated server restart | Verified (local; CI pending) | After the initial 32-active-tunnel outage, three additional restart cycles each interrupted eight active tunnels, recovered a new SSH generation and re-established a tunnel. Proxy FD count returned to 11 after every cycle (baseline 11); CI execution is pending. |
 
 ## P0 — Capacity and resource bounds
 
@@ -70,13 +70,15 @@ run an uncontrolled load against production systems. The CI integration harness 
 | Jump host / ProxyJump equivalent | Verified (local; CI pending) | Two independent local sshd instances passed end-to-end forwarding through the jump host, with separate target and jump host-key pins. |
 | Authentication failure | Verified (local; CI pending) | An unauthorized generated client key was rejected; no session was established and private-key material was absent from sshproxy logs. |
 | Host-key mismatch (target and jump) | Verified (local; CI pending) | Live target and jump-host host-key mismatches were independently rejected by the OpenSSH integration harness. |
-| Network delay, packet loss and abrupt reset | Blocked | Use `tc netem` or an isolated network namespace; verify keepalive and backoff recovery. |
+| Network delay, packet loss and abrupt reset | Verified (local; CI pending) | `tc netem` applied 40 ms delay, 10 ms jitter and 0.5% loss to loopback during real TLS-over-SOCKS5/SSH tests. Separate target-side TCP FIN-without-close_notify and TCP RST cases were observed as TLS truncation/transport errors. CI installs `iproute2`; it reports an explicit skip if network-admin capability is unavailable. |
+| TLS application-data integrity and shutdown | Verified (local; CI pending) | Real TLS E2E over SOCKS5 -> SSH -> TCP preserved exact 1 KiB, 64 KiB and 1 MiB payloads, 24 concurrent TLS sessions, and both clean close_notify directions; abrupt FIN/RST were not misclassified as clean TLS shutdown. |
+| Active tunnels during Jump Host loss | Verified (local; CI pending) | With 16 end-to-end tunnels established through two independent sshd instances, the jump daemon and its sessions were killed; every active tunnel observed EOF/reset, the jump host restarted, a new SSH generation was established and a new end-to-end tunnel succeeded. |
 
 ## P1 — Operations and observability
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
-| Prometheus metrics and alerts | Partial | `/metrics` exports uptime, RSS, SSH session/reconnect, connection, byte and failure metrics; added rules for target down, SSH outage/reconnect, tunnel failures, memory and poisoned destinations. `promtool` is not installed in the current environment; validate rules and alert delivery in a representative Prometheus stack. |
+| Prometheus metrics and alerts | Partial | `/metrics` exports uptime, RSS, SSH session/reconnect, connection, byte and failure metrics plus SSH channel-open in-flight, outcomes, timeouts, late responses and round-trip histogram. Added rules for target down, SSH outage/reconnect, tunnel failures, memory and poisoned destinations. `promtool` and alert delivery still need validation in a representative Prometheus stack. |
 | Liveness/readiness endpoints | Verified (metrics listener) | `GET /healthz` is process-service liveness and remains 200 during SSH reconnect; `GET /readyz` returns 503 until the SSH session is established. Endpoints are only available when the optional metrics listener is enabled. Loopback-only deployment is documented. |
 | systemd unit and hardening | Partial | Added an unprivileged, hardened unit with filesystem/kernel restrictions, resource limits, restart policy and a 35-second stop timeout. Validate with `systemd-analyze verify` and exercise under an actual systemd host. |
 | Log operations | Partial | `--log-format systemd` exists. Document journald retention, rate limits, and secret-safe diagnostics. |
@@ -110,7 +112,7 @@ is upgraded.
 
 ## Evidence from this hardening iteration
 
-- Debug and Release test suites: **101 passed, 0 failed** (including the public-key comment-insensitive host-key pin regression).
+- Debug test suite: **103 passed, 0 failed** (including channel-open late-response metrics and pending-open concurrency regressions); Release suite must be rerun for this revision.
 - Clippy with `-D warnings`, rustfmt check, dependency audit script, and release build: passed.
 - Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
 - Real OpenSSH integration: direct public-key authentication and SOCKS5 echo, one sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host host-key mismatch rejection, and unauthorized client-key rejection all passed.
@@ -120,7 +122,10 @@ is upgraded.
 - SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
 - systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
 - Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
-- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. The expanded CI run is pending. Network delay/loss/reset, repeated restart storms, and active-tunnel loss during a jump-host failure remain open.
+- Expanded local OpenSSH fault-injection run passed: `tc netem` delay 40 ms +/-10 ms and 0.5% loss; TLS 1 KiB/64 KiB/1 MiB exact payloads; bidirectional TLS close_notify; TCP FIN without close_notify; TCP RST; 24 concurrent TLS sessions; 32 active tunnels during direct sshd loss; three further active-tunnel restart cycles; and 16 active tunnels during Jump Host loss/recovery. Every repeated direct restart returned sshproxy FD count to baseline 11.
+- The same run passed 1024/1024 and 2048/2048 simultaneous SSH tunnels. Latest sampled peak RSS was 43.2/111.9 MiB; peak FDs were 1035/2059 and end FDs returned to 11/11. 4 KiB echo throughput was 1.20/2.12 MiB/s; setup-plus-echo p95 was 1.42/1.46 s (five-second hold excluded). These are local loopback baselines, not production SLOs.
+- SSH channel-open observability now includes request-correlated debug logs and Prometheus in-flight, started, confirmed, rejected, error, timeout, late-response and duration histogram metrics. The duration starts at russh API submission, not a wire-level packet timestamp.
+- Expanded CI run is pending. Forced 30-second shutdown boundary, low-FD exhaustion, production-equivalent hardware sustained soak/SLO, real systemd runtime, and representative Prometheus alert delivery remain open; do not sign off Production Ready.
 
 ## Production sign-off
 

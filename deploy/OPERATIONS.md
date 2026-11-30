@@ -52,6 +52,22 @@ curl --fail http://127.0.0.1:9090/readyz
 curl --fail http://127.0.0.1:9090/metrics
 ```
 
+For SSH forwarding diagnosis, inspect these Prometheus series:
+
+- `sshproxy_ssh_channel_open_in_flight`: requests still awaiting an SSH server response,
+  including requests whose local proxy caller already timed out.
+- `sshproxy_ssh_channel_open_timeouts_total` and
+  `sshproxy_ssh_channel_open_late_responses_total`: distinguishes a local timeout from a
+  delayed response that eventually arrived.
+- `sshproxy_ssh_channel_open_duration_seconds`: russh-submission-to-response histogram;
+  correlate it with the proxy timeout and `sshproxy_ssh_reconnects_total`.
+- `sshproxy_ssh_channel_open_confirmed_total`, `_rejected_total`, and `_errors_total`:
+  separates successful forwarding, destination rejection, and transport/russh errors.
+
+A rising in-flight gauge after local timeouts means the SSH requests have not yet received
+server responses; it does not by itself prove the target application is unhealthy. The
+channel-open duration measures the russh API wait, not the exact packet's wire-send timestamp.
+
 Merge [prometheus/sshproxy-prometheus.yml](prometheus/sshproxy-prometheus.yml) into the
 Prometheus server configuration and install
 [prometheus/sshproxy-alerts.yml](prometheus/sshproxy-alerts.yml) at the referenced rule path.
