@@ -39,5 +39,14 @@ jobs:
       - name: build (debug)
         run: cargo build --locked
 
+      - name: Install OpenSSH server for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes openssh-server
+          sudo install -d -m 755 /run/sshd
+
       - name: Process signal and graceful-drain smoke test
         run: scripts/test-signal-shutdown.sh
+
+      - name: Real OpenSSH integration and recovery tests
+        run: scripts/test-openssh-integration.sh

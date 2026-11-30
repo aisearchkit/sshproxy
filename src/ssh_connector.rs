@@ -184,6 +184,12 @@ mod build_preferred_tests {
   }
 }
 
+fn matches_pinned_host_key(presented: &PublicKey, pinned: &PublicKey) -> bool {
+  // ssh-key's PublicKey equality includes the optional OpenSSH comment. Comments are
+  // local labels, not part of the SSH key identity; compare only the wire key data.
+  presented.key_data() == pinned.key_data()
+}
+
 struct ClientHandler {
   /// Which hop this handler belongs to ("jump host" / "SSH server"), for debug logging.
   label: &'static str,
@@ -205,7 +211,7 @@ impl Handler for ClientHandler {
     // should be compared against; verifying the certificate's own signature/CA
     // chain is not something this proxy does or claims to do.
     let presented_key = server_public_key.public_key();
-    let same = presented_key == self.server_key;
+    let same = matches_pinned_host_key(&presented_key, &self.server_key);
     if !same {
       let key_display = presented_key.to_openssh().unwrap_or("<UNDISPLAYABLE>".into());
       log::error!("Server public key \"{key_display}\" does not match the configured key");
@@ -217,6 +223,23 @@ impl Handler for ClientHandler {
     log::debug!("{} session ended: {}", self.label, describe_reason_brief(&reason));
     let _ = self.disconnected.set(reason);
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod host_key_pin_tests {
+  use super::*;
+
+  #[test]
+  fn host_key_pin_ignores_openssh_comments_but_compares_key_material() {
+    let key_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPX44Jg56bA4tMTLGPQfJZz/dwdVMXtAyhKzb9n5YgLT";
+    let key_b = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEEH+gbj9XVeJMzmxNO2P5c74ZdG8Z4M5RthLw/dO8Mc";
+    let pinned = PublicKey::from_openssh(&format!("{key_a} provisioned-on-host-a")).unwrap();
+    let presented_same = PublicKey::from_openssh(&format!("{key_a} sshd-host-key")).unwrap();
+    let presented_different = PublicKey::from_openssh(&format!("{key_b} sshd-host-key")).unwrap();
+
+    assert!(matches_pinned_host_key(&presented_same, &pinned));
+    assert!(!matches_pinned_host_key(&presented_different, &pinned));
   }
 }
 

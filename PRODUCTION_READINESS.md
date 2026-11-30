@@ -12,7 +12,7 @@ alone are not evidence that a runtime property has been validated.
 - **Blocked** — validation needs an external environment, credentials, or operator action.
 - **Open** — not yet implemented or tested.
 
-Last reviewed: 2026-11-30. Reviewed revision: `d357b2ce36478971ec5f8ec8052a6ad1e0543557`.
+Last reviewed: 2026-11-30. Reviewed revision: `8613a15ef5ef14572aca2cb5abd4d37532caed91`.
 
 ## P0 — Security
 
@@ -32,9 +32,9 @@ Last reviewed: 2026-11-30. Reviewed revision: `d357b2ce36478971ec5f8ec8052a6ad1e
 | Destination failure isolation | Verified | HTTP/SOCKS5 status mapping tests; destination refusal/timeout must not invalidate a healthy SSH session. |
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
-| SSH transport loss during active tunnels | Partial | Unit-level session invalidation coverage exists. Add deterministic integration fault injection for an SSH server that drops/restarts the transport while multiple tunnels are active. |
+| SSH transport loss during active tunnels | Partial | Unit-level session invalidation coverage exists. The new OpenSSH CI harness verifies reconnect after a daemon restart with no active tunnel; deterministic transport loss with multiple active tunnels remains open. |
 | SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
-| Reconnect storm / repeated server restart | Open | Test repeated SSH daemon stop/start and verify bounded backoff, no task/FD leak, and eventual recovery. |
+| Reconnect storm / repeated server restart | Partial | The new OpenSSH CI harness stops and restarts a daemon once and verifies a replacement session plus a successful tunnel. Repeated restart storms and task/FD leak measurements remain open. |
 
 ## P0 — Capacity and resource bounds
 
@@ -67,10 +67,10 @@ local mock SOCKS5 echo server; the real SSH load profile remains unverified.
 
 | Scenario | Status | Acceptance evidence / next action |
 |---|---|---|
-| Normal public-key authentication and pinned host key | Blocked | Run against disposable OpenSSH daemon with generated test keys. |
-| Jump host / ProxyJump equivalent | Blocked | Use two disposable sshd instances; verify both host-key pins and end-to-end forwarding. |
-| Authentication failure | Blocked | Wrong user/key must never establish a session; logs must not expose key material. |
-| Host-key mismatch (target and jump) | Partial | Handler compares exact pinned key; add live sshd integration test for both hops. |
+| Normal public-key authentication and pinned host key | Verified | `scripts/test-openssh-integration.sh` passed against disposable local OpenSSH daemons with generated keys; the real SSH session carried an end-to-end SOCKS5 echo tunnel. CI now repeats this test. |
+| Jump host / ProxyJump equivalent | Verified | Two independent local sshd instances passed end-to-end forwarding through the jump host, with separate target and jump host-key pins. CI now repeats this test. |
+| Authentication failure | Verified | An unauthorized generated client key was rejected; no session was established and private-key material was absent from sshproxy logs. CI now repeats this test. |
+| Host-key mismatch (target and jump) | Verified | Live target and jump-host host-key mismatches were independently rejected by the OpenSSH integration harness. CI now repeats both cases. |
 | Network delay, packet loss and abrupt reset | Blocked | Use `tc netem` or an isolated network namespace; verify keepalive and backoff recovery. |
 
 ## P1 — Operations and observability
@@ -111,14 +111,15 @@ is upgraded.
 
 ## Evidence from this hardening iteration
 
-- Debug and Release test suites: **100 passed, 0 failed**.
+- Debug and Release test suites: **101 passed, 0 failed** (including the public-key comment-insensitive host-key pin regression).
 - Clippy with `-D warnings`, rustfmt check, dependency audit script, and release build: passed.
 - Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
+- Real OpenSSH integration: direct public-key authentication and SOCKS5 echo, one sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host host-key mismatch rejection, and unauthorized client-key rejection all passed.
 - Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. This does not substitute for a 1024/2048 load run.
 - SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
 - systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
 - Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
-- Real OpenSSH, jump-host, authentication-failure, host-key-mismatch and network-fault scenarios: blocked because this environment has no `sshd` or container runtime.
+- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. CI now repeats these scenarios. Network delay/loss/reset, repeated restart storms, and active-tunnel transport loss remain open.
 
 ## Production sign-off
 
