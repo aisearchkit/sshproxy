@@ -28,6 +28,7 @@ cargo test --release --all-targets --all-features --locked
 scripts/check-dependency-audit.sh
 cargo build --locked
 scripts/test-signal-shutdown.sh
+scripts/test-openssh-integration.sh  # Linux with openssh-server installed
 git diff --check
 ```
 
@@ -37,7 +38,7 @@ For a release-sensitive change, also run:
 cargo build --release --locked
 ```
 
-The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also runs a process-level SIGINT/SIGTERM smoke test that keeps a client connected across the signal and verifies graceful drain and conventional exit codes. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for the systemd, monitoring, rollback and load-test procedures.
+The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, host-key mismatch, and invalid client keys. A separate process-level SIGINT/SIGTERM smoke test keeps a client connected across the signal and verifies graceful drain and conventional exit codes. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for the systemd, monitoring, rollback and load-test procedures.
 
 ## Architecture map
 
@@ -117,3 +118,13 @@ Use concise conventional subjects, for example:
 - `docs: define issue and development workflow`
 
 Keep commits reviewable and avoid committing build output, local configuration, credentials, or generated artifacts.
+
+
+### Real OpenSSH integration tests
+
+On Linux, install `openssh-server`, ensure `/run/sshd` exists, provide passwordless `sudo` (the harness creates and removes a disposable test account and runs sshd as root), and build the debug binary,
+then run `scripts/test-openssh-integration.sh`. The CI job provisions disposable local
+sshd instances and generated test keys to verify direct public-key authentication, pinned
+host keys, SOCKS5 forwarding, recovery after an sshd restart, two-hop jump-host forwarding,
+rejection of mismatched target and jump-host keys, and rejection of an unauthorized client key. The test
+uses only loopback listeners and temporary credentials; it does not contact external hosts.
