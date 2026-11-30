@@ -250,6 +250,28 @@ else
     --cert "$work/tls.crt" --key "$work/tls.key"
 fi
 
+# Exercise channel-open scheduling on the SAME SSH session while established
+# direct-tcpip channels continuously transfer data. The dedicated harness includes
+# a single bulk channel, multiple bulk channels, and a non-reading destination that
+# forces SSH channel/TCP backpressure before new channel-open probes are issued.
+channel_open_stall_port="$(free_port)"
+if ! timeout 45 python3 "$repo_root/scripts/test-channel-open-under-load.py" \
+  --proxy-port "$socks_port" --target-host 127.0.0.1 \
+  --echo-port "$echo_port" --stall-port "$channel_open_stall_port" \
+  --bulk-channels 4 --probes 30 --warmup 2 --backpressure-warmup 0.2 \
+  --timeout 5 --max-open-ms 5000 --max-p95-regression-ms 3000 \
+  >"$work/channel-open-under-load.log" 2>&1; then
+  cat "$work/channel-open-under-load.log" >&2
+  echo "channel-open-under-load regression failed or exceeded 45 seconds" >&2
+  exit 1
+fi
+cat "$work/channel-open-under-load.log"
+# The test is intentionally run without reconnects: all phases must share the
+# original single SSH session, otherwise the scheduling result would be invalid.
+session_count="$(grep -c 'Established SSH session' "$log" || true)"
+[[ "$session_count" == 1 ]] || { echo "expected exactly one SSH session during channel-open load test, found ${session_count}" >&2; exit 1; }
+echo "PASS: all channel-open load phases used one unchanged SSH session"
+
 # Exercise real, simultaneously open SSH direct-tcpip channels at the requested scale.
 for count in 1024 2048; do
   echo "Running ${count}-concurrent real SSH tunnel load test..."
