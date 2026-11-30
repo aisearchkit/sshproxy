@@ -32,7 +32,7 @@ Last reviewed: 2026-11-30. Reviewed revision: `f52295a6f0813dc2ae019d294eba9965c
 | Destination failure isolation | Verified | HTTP/SOCKS5 status mapping tests; destination refusal/timeout must not invalidate a healthy SSH session. |
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
-| SSH transport loss during active tunnels | Verified (local; CI pending) | The real OpenSSH harness holds 32 active SOCKS5 tunnels, kills the sshd processes, verifies every tunnel observes EOF/reset, restarts sshd, and verifies a replacement session carries a new tunnel. The expanded CI run is pending. |
+| SSH transport loss during active tunnels | Verified | CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) held 32 active SOCKS5 tunnels, killed sshd, verified EOF/reset on all tunnels, restarted sshd, and verified a replacement session carried a new tunnel. |
 | SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
 | Reconnect storm / repeated server restart | Partial | The new OpenSSH CI harness stops and restarts a daemon once and verifies a replacement session plus a successful tunnel. Repeated restart storms and task/FD leak measurements remain open. |
 
@@ -43,8 +43,8 @@ Last reviewed: 2026-11-30. Reviewed revision: `f52295a6f0813dc2ae019d294eba9965c
 | Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. Real SSH load validates 1024/2048 concurrently. |
 | Outstanding SSH channel-open bound | Verified | Global in-flight open cap raised from 1024 to 4096 after the 2048-channel test exposed capacity rejections; 2048/2048 simultaneous real SSH tunnels then passed. The cap remains finite to protect against a non-responsive sshd.
 | Overflow-safe startup buffer budget guard | Verified | Startup rejects multiplication overflow and any `max_connections × buffer_size × 2` budget above 512 MiB; unit tests cover default, exact boundary and overflow. |
-| Measured runtime memory at load | Verified (loopback baseline) | During five-second real OpenSSH holds, sampled sshproxy peak RSS was 43.4 MiB at 1024 tunnels and 111.0 MiB at 2048. Repeat on production-equivalent hardware and account for OS/SSH server memory before setting host budgets. |
-| High-concurrency throughput | Verified (functional loopback baseline; CI pending) | Real OpenSSH tests held 1024/1024 and 2048/2048 established tunnels for five seconds with zero failures and exact echo verification. At 4 KiB payloads, measured throughput was 1.26/2.23 MiB/s and setup-plus-echo p95 latency was 1.34/2.06 s (the five-second hold is excluded). These are runner/loopback baselines, not production SLOs. |
+| Measured runtime memory at load | Verified (CI loopback baseline) | During five-second real OpenSSH holds, CI sampled sshproxy peak RSS at 44.5 MiB for 1024 tunnels and 111.7 MiB for 2048. Repeat on production-equivalent hardware and account for OS/SSH server memory before setting host budgets. |
+| High-concurrency throughput | Verified (functional CI baseline) | CI held 1024/1024 and 2048/2048 established tunnels for five seconds with zero failures and exact echo verification. At 4 KiB payloads, throughput was 1.30/2.53 MiB/s and setup-plus-echo p95 latency was 1.12/1.24 s (the five-second hold is excluded). These are runner/loopback baselines, not production SLOs. |
 | File descriptor exhaustion and recovery | Open | Run with a deliberately low `ulimit -n`, verify controlled accept failures and recovery without a busy loop or process crash. |
 
 ### Capacity test profile
@@ -66,10 +66,10 @@ run an uncontrolled load against production systems. The CI integration harness 
 
 | Scenario | Status | Acceptance evidence / next action |
 |---|---|---|
-| Normal public-key authentication and pinned host key | Verified (local; CI pending) | `scripts/test-openssh-integration.sh` passed against disposable local OpenSSH daemons with generated keys; the real SSH session carried an end-to-end SOCKS5 echo tunnel. |
-| Jump host / ProxyJump equivalent | Verified (local; CI pending) | Two independent local sshd instances passed end-to-end forwarding through the jump host, with separate target and jump host-key pins. |
-| Authentication failure | Verified (local; CI pending) | An unauthorized generated client key was rejected; no session was established and private-key material was absent from sshproxy logs. |
-| Host-key mismatch (target and jump) | Verified (local; CI pending) | Live target and jump-host host-key mismatches were independently rejected by the OpenSSH integration harness. |
+| Normal public-key authentication and pinned host key | Verified | CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) passed disposable OpenSSH public-key authentication, host-key pinning, and end-to-end SOCKS5 echo. |
+| Jump host / ProxyJump equivalent | Verified | CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) passed two-hop forwarding with independent target and jump host-key pins. |
+| Authentication failure | Verified | CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) rejected an unauthorized generated client key; no session was established and private-key material was absent from sshproxy logs. |
+| Host-key mismatch (target and jump) | Verified | CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) independently rejected target and jump-host host-key mismatches. |
 | Network delay, packet loss and abrupt reset | Blocked | Use `tc netem` or an isolated network namespace; verify keepalive and backoff recovery. |
 
 ## P1 — Operations and observability
@@ -115,12 +115,12 @@ is upgraded.
 - Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
 - Real OpenSSH integration: direct public-key authentication and SOCKS5 echo, one sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host host-key mismatch rejection, and unauthorized client-key rejection all passed.
 - Active-tunnel transport fault injection: 32 established tunnels all observed EOF/reset after sshd was killed; the replacement session reconnected and accepted a new tunnel.
-- Real SSH concurrency: 1024/1024 and 2048/2048 simultaneous SOCKS5 tunnels held for five seconds; exact echo checks passed. Peak FDs: 1035/2061 (13/13 after drain); sampled peak RSS: 42.5/110.3 MiB; 4 KiB echo throughput: 1.26/2.23 MiB/s; setup-plus-echo p95: 1.34/2.06 s.
+- Real SSH concurrency: 1024/1024 and 2048/2048 simultaneous SOCKS5 tunnels held for five seconds; exact echo checks passed. CI peak FDs: 1037/2061 (13/13 after drain); sampled peak RSS: 44.5/111.7 MiB; 4 KiB echo throughput: 1.30/2.53 MiB/s; setup-plus-echo p95: 1.12/1.24 s.
 - Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. Real OpenSSH 1024/2048 tests separately validate high-concurrency channel behavior.
 - SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
 - systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
 - Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
-- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. The expanded CI run is pending. Network delay/loss/reset, repeated restart storms, and active-tunnel loss during a jump-host failure remain open.
+- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. The expanded CI run [46336815273](https://github.com/aisearchkit/sshproxy/actions/runs/46336815273) passed. Network delay/loss/reset, repeated restart storms, and active-tunnel loss during a jump-host failure remain open.
 
 ## Production sign-off
 
