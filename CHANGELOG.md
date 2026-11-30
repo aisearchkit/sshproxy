@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Tests
+- Add real-OpenSSH channel-open scheduling regression coverage while one or multiple channels carry sustained bidirectional traffic, including a non-reading destination that forces TCP backpressure. Report P50/P95/P99/max open latency and compare against an idle baseline.
+
 ## [0.0.3] — request tracing and connection diagnostics (2026-11-30)
 
 ### Diagnostics
