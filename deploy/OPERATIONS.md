@@ -68,6 +68,34 @@ A rising in-flight gauge after local timeouts means the SSH requests have not ye
 server responses; it does not by itself prove the target application is unhealthy. The
 channel-open duration measures the russh API wait, not the exact packet's wire-send timestamp.
 
+### Following one connection through the logs
+
+Each SOCKS5 TCP request and each HTTP forward/CONNECT request receives a process-wide
+`trace=<id>`. Search journald or the configured log sink for that exact value to join
+request admission, destination selection, SSH channel-open, client protocol reply, and
+tunnel termination. The trace ID is intentionally not a Prometheus label, avoiding
+high-cardinality time series.
+
+At `RUST_LOG=info`, SSH channel opens taking 500 ms or longer and all rejected/errored
+opens include separate timings for russh round-trip, connector elapsed time, and total
+request elapsed time. The channel-open sequence number and SSH session generation are
+also logged. Late confirmations are explicitly logged and orphan channels are closed.
+Fast successful opens are debug-level; use `RUST_LOG=debug` when investigating local
+admission/scheduling details for those requests.
+
+For a slow trace, compare these intervals:
+
+1. SOCKS5 negotiation / request parsing (SOCKS5 only).
+2. `connector_wait` and `admission_to_submit` in SSH channel-open admission logs.
+3. `russh_round_trip` from russh API submission until the server response.
+4. Client protocol reply / HTTP CONNECT upgrade.
+5. Tunnel lifetime, byte counts, first EOF direction, and final I/O error.
+
+A long russh round-trip means the delay is after local admission and before russh receives
+the SSH server's channel-open response; it is not by itself proof that the destination
+application accepted or rejected the TCP connection. Packet capture on the SSH server is
+needed to split sshd scheduling/DNS/TCP connect from the SSH protocol response path.
+
 Merge [prometheus/sshproxy-prometheus.yml](prometheus/sshproxy-prometheus.yml) into the
 Prometheus server configuration and install
 [prometheus/sshproxy-alerts.yml](prometheus/sshproxy-alerts.yml) at the referenced rule path.

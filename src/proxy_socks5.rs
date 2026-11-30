@@ -71,7 +71,11 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
           }
         };
         let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
-        log::debug!("#{conn_nr}: Accepted connection from {src}");
+        let trace = crate::trace::TraceContext::new();
+        log::info!(
+          "trace={} #{conn_nr}: accepted SOCKS5 TCP connection from {src}",
+          trace.id
+        );
         // Small writes (TLS handshakes, interactive traffic) shouldn't wait for Nagle.
         let _ = stream.set_nodelay(true);
         let config = config.clone();
@@ -81,7 +85,15 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
         let metrics = metrics.clone();
         tasks.spawn(async move {
           let _permit = permit;
-          handle_request(conn_nr, src, config, stream, connector, reporter, metrics).await;
+          handle_request(
+            RequestMeta { conn_nr, trace, src },
+            config,
+            stream,
+            connector,
+            reporter,
+            metrics,
+          )
+          .await;
           drop(conn_guard); // held for the connection's whole lifetime, not just to construct it
         });
       }
@@ -122,37 +134,52 @@ fn reply_error_for(e: &ConnectError) -> ReplyError {
   }
 }
 
-async fn close_conn<C: AsyncClose + Unpin>(conn_nr: u64, mut conn: C) {
+async fn close_conn<C: AsyncClose + Unpin>(conn_nr: u64, trace_id: u64, mut conn: C) {
   if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
-    log::error!("#{conn_nr}: Failed to close downstream connection: {e}");
+    log::error!("trace={trace_id} #{conn_nr}: failed to close downstream connection: {e}");
   }
 }
 
-async fn handle_request<C: Connector + Sync + Send + 'static>(
+struct RequestMeta {
   conn_nr: u64,
+  trace: crate::trace::TraceContext,
   src: SocketAddr,
+}
+
+async fn handle_request<C: Connector + Sync + Send + 'static>(
+  request: RequestMeta,
   config: Arc<Config>,
   stream: TcpStream,
   connector: Arc<C>,
   reporter: Arc<ConnectReporter>,
   metrics: Arc<Metrics>,
 ) {
-  let req_deadline = Instant::now().add(config.request_timeout);
+  let RequestMeta { conn_nr, trace, src } = request;
+  let request_started = Instant::now();
+  let req_deadline = request_started.add(config.request_timeout);
   let proto = match timeout_at(req_deadline, Socks5ServerProtocol::accept_no_auth(stream)).await {
     Ok(Ok(proto)) => proto,
     Ok(Err(e)) => {
-      log::warn!("#{conn_nr}: SOCKS5 negotiation failed: {e}");
+      log::warn!(
+        "trace={} #{conn_nr}: SOCKS5 negotiation failed after {}: {e}",
+        trace.id,
+        crate::log_throttle::human_duration(request_started.elapsed())
+      );
       return;
     }
     Err(_) => {
-      log::warn!("#{conn_nr}: SOCKS5 negotiation timed out");
+      log::warn!(
+        "trace={} #{conn_nr}: SOCKS5 negotiation timed out after {}",
+        trace.id,
+        crate::log_throttle::human_duration(request_started.elapsed())
+      );
       return;
     }
   };
   let (proto, dst) = match timeout_at(req_deadline, proto.read_command()).await {
     Ok(Ok((proto, command, dst))) => {
       if command != Socks5Command::TCPConnect {
-        log::warn!("#{conn_nr}: Unsupported SOCKS5 command {command:?}");
+        log::warn!("trace={} #{conn_nr}: unsupported SOCKS5 command {command:?}", trace.id);
         let _ = proto.reply_error(&ReplyError::CommandNotSupported).await;
         return;
       }
@@ -171,50 +198,77 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       )
     }
     Ok(Err(e)) => {
-      log::warn!("#{conn_nr}: Failed to read SOCKS5 command: {e}");
+      log::warn!(
+        "trace={} #{conn_nr}: failed to read SOCKS5 command after {}: {e}",
+        trace.id,
+        crate::log_throttle::human_duration(request_started.elapsed())
+      );
       return;
     }
     Err(_) => {
-      log::warn!("#{conn_nr}: SOCKS5 request timed out before the client sent a command");
+      log::warn!(
+        "trace={} #{conn_nr}: SOCKS5 request timed out before command after {}",
+        trace.id,
+        crate::log_throttle::human_duration(request_started.elapsed())
+      );
       return;
     }
   };
-  log::debug!("#{conn_nr}: Attempting to proxy connection to {dst}");
-  let conn = match connector.connect(&dst, &src, config.connect_timeout).await {
+  log::info!(
+    "trace={} #{conn_nr} socks5 request parsed: client={src} destination={dst}; negotiation_elapsed={}",
+    trace.id,
+    crate::log_throttle::human_duration(request_started.elapsed())
+  );
+  log::debug!("trace={} #{conn_nr}: starting SSH destination connect", trace.id);
+  let connect_started = Instant::now();
+  let conn = match crate::trace::scope(trace, connector.connect(&dst, &src, config.connect_timeout)).await {
     Ok(conn) => {
       reporter.success(&dst);
       conn
     }
     Err(e) => {
       metrics.record_socks5_connect_failed();
-      reporter.failure("socks5", conn_nr, &dst, &e);
-      let _ = timeout(config.request_timeout, proto.reply_error(&reply_error_for(&e))).await;
+      reporter.failure("socks5", conn_nr, trace.id, &dst, &e);
+      let reply = reply_error_for(&e);
+      log::warn!(
+        "trace={} #{conn_nr}: returning SOCKS5 failure reply {reply:?} for {dst}",
+        trace.id
+      );
+      let _ = timeout(config.request_timeout, proto.reply_error(&reply)).await;
       return;
     }
   };
   let mut stream = match timeout(config.request_timeout, proto.reply_success(REPLY_ADDR)).await {
     Ok(Ok(stream)) => stream,
     Ok(Err(e)) => {
-      log::warn!("#{conn_nr}: Failed to send SOCKS5 reply (client gone?): {e}");
+      log::warn!(
+        "trace={} #{conn_nr}: failed to send SOCKS5 success reply (client gone?): {e}",
+        trace.id
+      );
       let conn = pin!(conn);
-      close_conn(conn_nr, conn).await;
+      close_conn(conn_nr, trace.id, conn).await;
       return;
     }
     Err(_) => {
-      log::warn!("#{conn_nr}: Timed out sending SOCKS5 reply");
+      log::warn!("trace={} #{conn_nr}: timed out sending SOCKS5 success reply", trace.id);
       let conn = pin!(conn);
-      close_conn(conn_nr, conn).await;
+      close_conn(conn_nr, trace.id, conn).await;
       return;
     }
   };
+  log::info!(
+    "trace={} #{conn_nr} socks5 tunnel established for {dst}; connect_elapsed={}",
+    trace.id,
+    crate::log_throttle::human_duration(connect_started.elapsed())
+  );
   let mut conn = pin!(conn);
   let buffer_size = config.buffer_size;
   let started = Instant::now();
   match crate::tunnel::copy_bidirectional(&mut stream, &mut conn, buffer_size).await {
-    Ok(stats) => reporter.tunnel_completed("socks5", conn_nr, &dst, stats, started.elapsed()),
-    Err(e) => reporter.tunnel_io_error("socks5", conn_nr, &dst, started.elapsed(), &e),
+    Ok(stats) => reporter.tunnel_completed("socks5", conn_nr, trace.id, &dst, stats, started.elapsed()),
+    Err(e) => reporter.tunnel_io_error("socks5", conn_nr, trace.id, &dst, started.elapsed(), &e),
   }
-  close_conn(conn_nr, conn).await;
+  close_conn(conn_nr, trace.id, conn).await;
 }
 
 #[cfg(test)]

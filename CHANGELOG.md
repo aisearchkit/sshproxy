@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Diagnostics
+- Add process-wide per-request trace IDs across SOCKS5, HTTP forward/CONNECT, SSH channel-open, late-response cleanup, and tunnel termination logs.
+- Report slow (>=500 ms) SSH channel opens at info level with separate russh round-trip, connector, and end-to-end request timings; retain fast-success detail at debug level.
+- Document trace-based incident analysis and the limits of interpreting SSH channel-open latency.
+
 ## [0.0.2] — reliability and operations hardening (2026-11-30)
 
 ### Added

@@ -243,7 +243,7 @@ impl ConnectReporter {
   }
 
   /// Opening a connection to `dst` failed. `proto` is `"socks5"` or `"http"`.
-  pub fn failure(&self, proto: &str, conn_nr: u64, dst: &InetAddr, err: &ConnectError) {
+  pub fn failure(&self, proto: &str, conn_nr: u64, trace_id: u64, dst: &InetAddr, err: &ConnectError) {
     let line = self
       .state
       .lock()
@@ -255,7 +255,7 @@ impl ConnectReporter {
         over,
         over_budget,
       }) => {
-        let mut msg = format!("#{conn_nr} {proto} {dst}: {err}");
+        let mut msg = format!("trace={trace_id} #{conn_nr} {proto} {dst}: {err}");
         append_repeat_details(
           &mut msg,
           failures,
@@ -267,7 +267,7 @@ impl ConnectReporter {
         );
         log::warn!(target: TARGET, "{msg}");
       }
-      None => log::debug!(target: TARGET, "#{conn_nr} {proto} {dst}: {err}"),
+      None => log::debug!(target: TARGET, "trace={trace_id} #{conn_nr} {proto} {dst}: {err}"),
     }
   }
 }
@@ -278,14 +278,22 @@ impl ConnectReporter {
   /// connection closed. For HTTPS this is exactly what a client reports as "TLS
   /// unexpected EOF": the connection was established, then dropped during (or right
   /// after) the handshake, by the destination or something in front of it.
-  pub fn closed_without_reply(&self, proto: &str, conn_nr: u64, dst: &InetAddr, sent: u64, after: Duration) {
+  pub fn closed_without_reply(
+    &self,
+    proto: &str,
+    conn_nr: u64,
+    trace_id: u64,
+    dst: &InetAddr,
+    sent: u64,
+    after: Duration,
+  ) {
     let line = self
       .empty_closes
       .lock()
       .unwrap()
       .on_failure(dst, Instant::now(), self.interval);
     let base = format!(
-      "#{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {sent} bytes)",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {sent} bytes)",
       human_duration(after)
     );
     match line {
@@ -327,6 +335,7 @@ impl ConnectReporter {
     &self,
     proto: &str,
     conn_nr: u64,
+    trace_id: u64,
     dst: &InetAddr,
     stats: crate::tunnel::Stats,
     after: Duration,
@@ -336,7 +345,7 @@ impl ConnectReporter {
     }
     if stats.first_eof == crate::tunnel::Direction::UpstreamToClient && stats.client_to_upstream > 0 {
       if stats.upstream_to_client == 0 {
-        self.closed_without_reply(proto, conn_nr, dst, stats.client_to_upstream, after);
+        self.closed_without_reply(proto, conn_nr, trace_id, dst, stats.client_to_upstream, after);
         return;
       }
       let line = self
@@ -345,7 +354,7 @@ impl ConnectReporter {
         .unwrap()
         .on_failure(dst, Instant::now(), self.interval);
       let msg = format!(
-        "#{conn_nr} {proto} {dst}: upstream closed its write side first after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
+        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream closed its write side first after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
         human_duration(after),
         stats.client_to_upstream,
         stats.upstream_to_client
@@ -378,11 +387,19 @@ impl ConnectReporter {
       if stats.upstream_to_client > 0 {
         self.got_reply(dst);
       }
-      log::debug!(
-        target: TARGET,
-        "#{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; first EOF: {:?}",
-        human_duration(after), stats.client_to_upstream, stats.upstream_to_client, stats.first_eof
-      );
+      if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
+        log::info!(
+          target: TARGET,
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed with upstream-first EOF after {}; client->upstream {} bytes, upstream->client {} bytes",
+          human_duration(after), stats.client_to_upstream, stats.upstream_to_client
+        );
+      } else {
+        log::debug!(
+          target: TARGET,
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; first EOF: {:?}",
+          human_duration(after), stats.client_to_upstream, stats.upstream_to_client, stats.first_eof
+        );
+      }
     }
   }
 
@@ -393,6 +410,7 @@ impl ConnectReporter {
     &self,
     proto: &str,
     conn_nr: u64,
+    trace_id: u64,
     dst: &InetAddr,
     after: Duration,
     error: &crate::tunnel::CopyError,
@@ -415,7 +433,7 @@ impl ConnectReporter {
       }
     };
     let mut msg = format!(
-      "#{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF: {:?}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF: {:?}; I/O: {error}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,

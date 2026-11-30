@@ -39,7 +39,9 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 
 ## Diagnostics
 
-CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS and cannot read TLS alerts or certificate errors. It now records the first half-close direction, bytes transferred in both directions, elapsed time, SSH-session invalidation, and TCP reset/EOF errors. A short upstream-first close is called out as a possible cause of a client-side TLS `UNEXPECTED_EOF`, without falsely claiming which network hop caused it.
+CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS and cannot read TLS alerts or certificate errors. It records the first half-close direction, bytes transferred in both directions, elapsed time, SSH-session invalidation, and TCP reset/EOF errors. A short upstream-first close is called out as a possible cause of a client-side TLS `UNEXPECTED_EOF`, without falsely claiming which network hop caused it.
+
+Every accepted SOCKS5 request and every HTTP forward/CONNECT request gets a process-wide `trace=<id>`. The same ID appears in proxy lifecycle logs, SSH channel-open logs (including slow and late replies), and tunnel completion/error logs. At the default `RUST_LOG=info`, opens taking at least 500 ms and all non-confirmation outcomes are recorded with separate russh round-trip, connector, and end-to-end request timings. Fast successful opens remain debug-level to avoid flooding normal logs. Use the trace ID to join the events for one request; use `/metrics` for fleet-wide latency and backlog trends.
 
 For more detail, run with `RUST_LOG=debug`:
 

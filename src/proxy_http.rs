@@ -253,15 +253,20 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     },
     None => return Ok(simple_response(400, "Authority must be present")),
   };
-  log::debug!("#{conn_nr}: Attempting to tunnel connection to {dst}");
-  let conn = match connector.connect(&dst, &src, config.connect_timeout).await {
+  let trace = crate::trace::TraceContext::new();
+  log::info!(
+    "trace={} #{conn_nr} http_connect request accepted: client={src} destination={dst}",
+    trace.id
+  );
+  let connect_started = Instant::now();
+  let conn = match crate::trace::scope(trace, connector.connect(&dst, &src, config.connect_timeout)).await {
     Ok(conn) => {
       reporter.success(&dst);
       conn
     }
     Err(e) => {
       metrics.record_http_connect_failed();
-      reporter.failure("http", conn_nr, &dst, &e);
+      reporter.failure("http", conn_nr, trace.id, &dst, &e);
       return Ok(simple_response(
         status_for(&e),
         format!("#{conn_nr}: Failed to connect to {dst}: {e}"),
@@ -279,27 +284,48 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     return Ok(simple_response(503, "Connection state unavailable"));
   };
   let buffer_size = config.buffer_size;
+  log::info!(
+    "trace={} #{conn_nr} http_connect SSH tunnel established for {dst}; connect_elapsed={}",
+    trace.id,
+    crate::log_throttle::human_duration(connect_started.elapsed())
+  );
+  let upgrade_started = Instant::now();
   background.spawn(async move {
     let _tunnel_permit = tunnel_permit;
     let _tunnel_guard = tunnel_guard;
     match hyper::upgrade::on(req).await {
       Ok(upgraded) => {
+        log::info!(
+          "trace={} #{conn_nr} HTTP CONNECT client upgrade completed for {dst}; upgrade_wait={}; request_elapsed={}",
+          trace.id,
+          crate::log_throttle::human_duration(upgrade_started.elapsed()),
+          crate::log_throttle::human_duration(trace.started_at.elapsed())
+        );
         let mut conn = pin!(conn);
         let mut upgraded = TokioIo::new(upgraded);
         let started = Instant::now();
         match crate::tunnel::copy_bidirectional(&mut upgraded, &mut conn, buffer_size).await {
-          Ok(stats) => reporter.tunnel_completed("http", conn_nr, &dst, stats, started.elapsed()),
-          Err(e) => reporter.tunnel_io_error("http", conn_nr, &dst, started.elapsed(), &e),
+          Ok(stats) => reporter.tunnel_completed("http", conn_nr, trace.id, &dst, stats, started.elapsed()),
+          Err(e) => reporter.tunnel_io_error("http", conn_nr, trace.id, &dst, started.elapsed(), &e),
         }
         if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
-          log::error!("#{conn_nr}: Failed to close downstream connection: {e}");
+          log::error!(
+            "trace={} #{conn_nr}: failed to close downstream connection: {e}",
+            trace.id
+          );
         }
       }
       Err(e) => {
-        log::error!("#{conn_nr}: Failed to upgrade connection: {e}");
+        log::warn!(
+          "trace={} #{conn_nr}: HTTP CONNECT client upgrade failed for {dst}: {e}",
+          trace.id
+        );
         let mut conn = pin!(conn);
         if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
-          log::error!("#{conn_nr}: Failed to close downstream connection: {e}");
+          log::error!(
+            "trace={} #{conn_nr}: failed to close downstream connection: {e}",
+            trace.id
+          );
         }
       }
     }
@@ -380,30 +406,53 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
     Err(e) => return simple_response(400, format!("Invalid destination address: {e}")),
   };
 
-  log::debug!("#{conn_nr}: Forwarding {} request to {dst}", req.method());
-  let conn = match connector.connect(&dst, &src, config.connect_timeout).await {
+  let trace = crate::trace::TraceContext::new();
+  log::info!(
+    "trace={} #{conn_nr} http_forward request: method={} client={src} destination={dst}",
+    trace.id,
+    req.method()
+  );
+  let connect_started = Instant::now();
+  let conn = match crate::trace::scope(trace, connector.connect(&dst, &src, config.connect_timeout)).await {
     Ok(conn) => {
       reporter.success(&dst);
       conn
     }
     Err(e) => {
       metrics.record_http_connect_failed();
-      reporter.failure("http", conn_nr, &dst, &e);
+      reporter.failure("http", conn_nr, trace.id, &dst, &e);
       return simple_response(status_for(&e), format!("#{conn_nr}: Failed to connect to {dst}: {e}"));
     }
   };
 
+  log::info!(
+    "trace={} #{conn_nr} http_forward SSH tunnel established for {dst}; connect_elapsed={}",
+    trace.id,
+    crate::log_throttle::human_duration(connect_started.elapsed())
+  );
   let io = TokioIo::new(conn);
   let (mut sender, upstream_conn) = match timeout(config.request_timeout, client_http1::handshake(io)).await {
     Ok(Ok(pair)) => pair,
-    Ok(Err(e)) => return simple_response(502, format!("#{conn_nr}: Upstream handshake failed: {e}")),
-    Err(_) => return simple_response(504, format!("#{conn_nr}: Upstream handshake timed out")),
+    Ok(Err(e)) => {
+      log::warn!(
+        "trace={} #{conn_nr} http_forward upstream HTTP handshake failed for {dst}: {e}",
+        trace.id
+      );
+      return simple_response(502, format!("#{conn_nr}: Upstream handshake failed: {e}"));
+    }
+    Err(_) => {
+      log::warn!(
+        "trace={} #{conn_nr} http_forward upstream HTTP handshake timed out for {dst}",
+        trace.id
+      );
+      return simple_response(504, format!("#{conn_nr}: Upstream handshake timed out"));
+    }
   };
   // Drives the upstream connection's I/O in the background; `sender.send_request`
   // below is what actually waits for a response.
   background.spawn(async move {
     if let Err(e) = upstream_conn.await {
-      log::debug!("#{conn_nr}: Upstream connection closed: {e}");
+      log::debug!("trace={} #{conn_nr}: upstream HTTP connection closed: {e}", trace.id);
     }
   });
 
@@ -436,8 +485,20 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
 
   let upstream_response = match timeout(config.request_timeout, sender.send_request(req)).await {
     Ok(Ok(resp)) => resp,
-    Ok(Err(e)) => return simple_response(502, format!("#{conn_nr}: Upstream request failed: {e}")),
-    Err(_) => return simple_response(504, format!("#{conn_nr}: Upstream request timed out")),
+    Ok(Err(e)) => {
+      log::warn!(
+        "trace={} #{conn_nr} http_forward upstream request failed for {dst}: {e}",
+        trace.id
+      );
+      return simple_response(502, format!("#{conn_nr}: Upstream request failed: {e}"));
+    }
+    Err(_) => {
+      log::warn!(
+        "trace={} #{conn_nr} http_forward upstream request timed out for {dst}",
+        trace.id
+      );
+      return simple_response(504, format!("#{conn_nr}: Upstream request timed out"));
+    }
   };
 
   let (mut parts, body) = upstream_response.into_parts();
@@ -497,6 +558,7 @@ mod connect_e2e_tests {
   struct TestConnector {
     stream: Mutex<Option<DuplexStream>>,
     error: Option<ConnectError>,
+    trace_ids: Arc<Mutex<Vec<Option<u64>>>>,
   }
 
   impl TestConnector {
@@ -504,6 +566,7 @@ mod connect_e2e_tests {
       Self {
         stream: Mutex::new(Some(stream)),
         error: None,
+        trace_ids: Arc::new(Mutex::new(Vec::new())),
       }
     }
 
@@ -511,6 +574,7 @@ mod connect_e2e_tests {
       Self {
         stream: Mutex::new(None),
         error: Some(error),
+        trace_ids: Arc::new(Mutex::new(Vec::new())),
       }
     }
   }
@@ -524,6 +588,11 @@ mod connect_e2e_tests {
       _src: &SocketAddr,
       _timeout: Duration,
     ) -> Result<Self::Connection, ConnectError> {
+      self
+        .trace_ids
+        .lock()
+        .unwrap()
+        .push(crate::trace::current().map(|context| context.id));
       if let Some(error) = &self.error {
         return Err(error.clone());
       }
@@ -605,10 +674,19 @@ mod connect_e2e_tests {
   async fn client_disconnect_after_connect_closes_the_upstream_write_side() {
     let (proxy_stream, mut upstream) = tokio::io::duplex(1024);
     let connector = Arc::new(TestConnector::connected(proxy_stream));
+    let trace_ids = connector.trace_ids.clone();
     let (addr, shutdown, server) = start_proxy(connector).await;
     let mut client = TcpStream::connect(addr).await.unwrap();
     let headers = send_connect_and_read_headers(&mut client).await;
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    {
+      let observed = trace_ids.lock().unwrap();
+      assert_eq!(observed.len(), 1);
+      assert!(
+        observed[0].is_some(),
+        "proxy request trace must reach Connector::connect"
+      );
+    }
 
     drop(client);
     let mut unexpected = Vec::new();

@@ -1332,12 +1332,26 @@ impl Connector {
       let slot = self.pending_opens.acquire(dst)?;
       let admitted_at = Instant::now();
       let open_id = CHANNEL_OPEN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+      let trace = crate::trace::current().unwrap_or_else(crate::trace::TraceContext::new);
+      let trace_id = trace.id;
+      let trace_elapsed = trace.started_at.elapsed();
       let same_destination_in_flight = self.pending_opens.in_flight_for(dst);
-      log::debug!(
-        "SSH channel-open #{open_id} admitted for {dst} on session #{} after {}; same-destination in-flight={same_destination_in_flight}",
-        generation.id,
-        human_duration(admitted_at.duration_since(started))
-      );
+      let connector_wait = admitted_at.duration_since(started);
+      if connector_wait >= Duration::from_millis(500) {
+        log::info!(
+          "trace={trace_id} SSH channel-open #{open_id} admitted for {dst} on session #{} after connector_wait={}; request_elapsed={}; same-destination in-flight={same_destination_in_flight}",
+          generation.id,
+          human_duration(connector_wait),
+          human_duration(trace_elapsed)
+        );
+      } else {
+        log::debug!(
+          "trace={trace_id} SSH channel-open #{open_id} admitted for {dst} on session #{}; connector_wait={}; request_elapsed={}; same-destination in-flight={same_destination_in_flight}",
+          generation.id,
+          human_duration(connector_wait),
+          human_duration(trace_elapsed)
+        );
+      }
       match open_channel(
         &generation,
         slot,
@@ -1348,6 +1362,8 @@ impl Connector {
           proxy_started_at: started,
           admitted_at,
           open_id,
+          trace_id,
+          trace_started_at: trace.started_at,
           metrics: self.metrics.clone(),
         },
       )
@@ -1365,7 +1381,8 @@ impl Connector {
           self.metrics.record_ssh_channel_open_timed_out();
           self.pending_opens.mark_timed_out(dst);
           log::debug!(
-            "Channel open to {dst} got no answer after {}; SSH session #{} is still up, not reconnecting",
+            "trace={} SSH channel-open #{open_id} to {dst} timed out after {}; SSH session #{} is still up, not reconnecting",
+            trace_id,
             human_duration(started.elapsed()),
             generation.id
           );
@@ -1383,7 +1400,7 @@ impl Connector {
             // (another session-wide teardown).
             self.poison_destination(dst, probe_token);
             if retried_once {
-              log::debug!("{dst} triggered a second session teardown in a row; giving up");
+              log::warn!("trace={trace_id} {dst} triggered a second SSH session teardown in a row; giving up");
               return Err(ConnectError::SessionLost { detail });
             }
           }
@@ -1392,7 +1409,7 @@ impl Connector {
           }
           retried_once = true;
           log::debug!(
-            "SSH session #{} died while opening {dst} ({detail}); retrying on the next session",
+            "trace={trace_id} SSH session #{} died while opening {dst} ({detail}); retrying on the next session",
             generation.id
           );
         }
@@ -1415,6 +1432,8 @@ struct OpenContext {
   proxy_started_at: Instant,
   admitted_at: Instant,
   open_id: u64,
+  trace_id: u64,
+  trace_started_at: std::time::Instant,
   metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -1441,11 +1460,13 @@ async fn open_channel(
     let submitted_at = Instant::now();
     context.metrics.record_ssh_channel_open_started();
     log::debug!(
-      "SSH channel-open #{} submitted for {dst} on session #{} after {} ({} since proxy request); same-destination in-flight={}",
+      "trace={} SSH channel-open #{} submitted for {dst} on session #{}; admission_to_submit={} connector_elapsed={} request_elapsed={}; same-destination in-flight={}",
+      context.trace_id,
       context.open_id,
       generation.id,
       human_duration(submitted_at.duration_since(context.admitted_at)),
       human_duration(submitted_at.duration_since(context.proxy_started_at)),
+      human_duration(context.trace_started_at.elapsed()),
       slot.pending.in_flight_for(&slot.dst)
     );
     let result = generation
@@ -1464,13 +1485,26 @@ async fn open_channel(
       Err(_) => ("transport-error", ChannelOpenOutcome::Error),
     };
     context.metrics.record_ssh_channel_open_finished(open_elapsed, outcome);
-    log::debug!(
-      "SSH channel-open #{} {result_label} for {dst} on session #{} after {}; total since proxy request={}",
-      context.open_id,
-      generation.id,
-      human_duration(open_elapsed),
-      human_duration(context.proxy_started_at.elapsed())
-    );
+    let log_slow_open = open_elapsed >= Duration::from_millis(500) || !matches!(outcome, ChannelOpenOutcome::Confirmed);
+    if log_slow_open {
+      log::info!(
+        "trace={} SSH channel-open #{} {result_label} for {dst} on session #{}; russh_round_trip={} connector_total={} request_total={}",
+        context.trace_id,
+        context.open_id,
+        generation.id,
+        human_duration(open_elapsed),
+        human_duration(context.proxy_started_at.elapsed()),
+        human_duration(context.trace_started_at.elapsed())
+      );
+    } else {
+      log::debug!(
+        "trace={} SSH channel-open #{} confirmed for {dst} on session #{} in {}",
+        context.trace_id,
+        context.open_id,
+        generation.id,
+        human_duration(open_elapsed)
+      );
+    }
     if matches!(&result, Ok(_) | Err(russh::Error::ChannelOpenFailure(_))) {
       // The server did answer (open or refusal), however late: the destination is
       // not stuck any more.
@@ -1479,16 +1513,18 @@ async fn open_channel(
     if let Err(result) = tx.send(result) {
       context.metrics.record_ssh_channel_open_late_response();
       if let Ok(channel) = result {
-        log::debug!(
-          "SSH channel-open #{} for {} was confirmed after {}; nobody was waiting any more",
+        log::info!(
+          "trace={} SSH channel-open #{} for {} was confirmed late after {}; nobody was waiting any more; closing orphan channel",
+          context.trace_id,
           context.open_id,
           slot.dst,
           human_duration(submitted_at.elapsed())
         );
         let _ = channel.close().await;
       } else {
-        log::debug!(
-          "SSH channel-open #{} for {} received a late response after the proxy caller timed out ({})",
+        log::info!(
+          "trace={} SSH channel-open #{} for {} received a late rejection/error after caller cancellation/timeout ({})",
+          context.trace_id,
           context.open_id,
           slot.dst,
           human_duration(submitted_at.elapsed())
