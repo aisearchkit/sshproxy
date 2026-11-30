@@ -1,6 +1,8 @@
 ## [Unreleased]
 
 ### Added
+- Raise the bounded outstanding SSH channel-open limit from 1024 to 4096 after real 2048-tunnel load exposed the previous cap; the higher cap remains finite.
+- Real OpenSSH fault injection for 32 active tunnels during abrupt sshd loss, automatic reconnect, and 1024/2048 simultaneous tunnel load with peak FD/RSS sampling.
 - A disposable OpenSSH integration harness in CI covering public-key authentication, pinned host keys, direct SOCKS5 forwarding, sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host key-mismatch rejection, and unauthorized client-key rejection.
 - Production readiness acceptance matrix covering security, fault recovery, capacity, real OpenSSH integration, operations, and release verification.
 - Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard, a cross-protocol shared-connection-limit/permit-release regression test, process-level SIGINT/SIGTERM drain smoke tests, liveness/readiness endpoints, Prometheus alert rules, a hardened systemd unit, deployment/rollback guidance, a concurrent SOCKS5 load-test harness, systemd deployment and Prometheus alert examples, and Dependabot update checks.

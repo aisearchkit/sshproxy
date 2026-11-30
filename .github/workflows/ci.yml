@@ -48,5 +48,5 @@ jobs:
       - name: Process signal and graceful-drain smoke test
         run: scripts/test-signal-shutdown.sh
 
-      - name: Real OpenSSH integration and recovery tests
+      - name: Real OpenSSH fault injection and 1024/2048 tunnel load tests
         run: scripts/test-openssh-integration.sh

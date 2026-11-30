@@ -28,7 +28,7 @@ cargo test --release --all-targets --all-features --locked
 scripts/check-dependency-audit.sh
 cargo build --locked
 scripts/test-signal-shutdown.sh
-scripts/test-openssh-integration.sh  # Linux with openssh-server installed
+scripts/test-openssh-integration.sh  # Linux with openssh-server installed; includes 1024/2048 concurrent real SSH tunnels
 git diff --check
 ```
 
@@ -38,7 +38,7 @@ For a release-sensitive change, also run:
 cargo build --release --locked
 ```
 
-The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, host-key mismatch, and invalid client keys. A separate process-level SIGINT/SIGTERM smoke test keeps a client connected across the signal and verifies graceful drain and conventional exit codes. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for the systemd, monitoring, rollback and load-test procedures.
+The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, target/jump host-key mismatch, and invalid client keys. It holds 1024 and 2048 concurrent real SSH tunnels for five seconds, samples peak RSS/FDs, and kills sshd while 32 tunnels are active to verify transport invalidation and reconnect. A separate process-level SIGINT/SIGTERM smoke test keeps a client connected across the signal and verifies graceful drain and conventional exit codes. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for the systemd, monitoring, rollback and load-test procedures.
 
 ## Architecture map
 
