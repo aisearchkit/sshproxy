@@ -40,7 +40,7 @@ Last reviewed: 2026-11-30. Reviewed revision: `d357b2ce36478971ec5f8ec8052a6ad1e
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
-| Shared connection limit | Partial | HTTP and SOCKS5 use the same semaphore; default is 1024 and config is bounded to 65536. Add a cross-listener test that proves the aggregate limit and permit release after cancellation. |
+| Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. The 1024+ load profile remains open below. |
 | Overflow-safe startup buffer budget guard | Verified | Startup rejects multiplication overflow and any `max_connections × buffer_size × 2` budget above 512 MiB; unit tests cover default, exact boundary and overflow. |
 | Measured runtime memory at load | Open | Measure actual RSS under 1024 and 2048 active tunnels; include runtime overhead, SSH channel buffers and task stacks. |
 | High-concurrency throughput | Open | Run the reproducible load profile below on a dedicated host; record throughput, p50/p95/p99 latency, errors, CPU, RSS and open FDs. |
