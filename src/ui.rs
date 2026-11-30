@@ -477,7 +477,8 @@ pub async fn run_ticker(ui: Arc<Ui>) {
   }
 }
 
-/// Completes on Ctrl+C or SIGTERM, with the conventional exit code (130 / 143).
+/// Completes on Ctrl+C (130) or SIGTERM (0). A handled SIGTERM is a clean stop,
+/// which lets systemd distinguish graceful shutdown from an application failure.
 /// Used in both UI and headless modes so listener shutdown is always coordinated.
 pub async fn wait_for_shutdown() -> u8 {
   #[cfg(unix)]
@@ -486,7 +487,7 @@ pub async fn wait_for_shutdown() -> u8 {
     match signal(SignalKind::terminate()) {
       Ok(mut term) => tokio::select! {
         r = tokio::signal::ctrl_c() => if r.is_ok() { 130 } else { std::future::pending().await },
-        _ = term.recv() => 143,
+        _ = term.recv() => 0,
       },
       Err(_) => match tokio::signal::ctrl_c().await {
         Ok(()) => 130,

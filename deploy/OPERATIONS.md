@@ -73,7 +73,23 @@ Prometheus server configuration and install
 [prometheus/sshproxy-alerts.yml](prometheus/sshproxy-alerts.yml) at the referenced rule path.
 The memory threshold assumes the example 768 MiB systemd limit; tune it to the actual host
 budget. Validate the configuration with `promtool check rules` and `promtool check config`
-before reloading Prometheus.
+before reloading Prometheus. The repository's `scripts/test-prometheus-alert-delivery.sh`
+starts isolated Prometheus and Alertmanager processes and verifies that a firing
+`SSHProxySSHSessionUnavailable` alert reaches a local HTTP webhook. It accelerates the
+pending duration for the smoke only; it does not validate your production receiver,
+credentials, routing, or on-call acknowledgement. Exercise those with a controlled alert
+in the target monitoring environment.
+
+The hardened unit can be smoke-tested on a real systemd host with:
+
+```sh
+sudo scripts/test-systemd.sh
+```
+
+This installs a temporary service under a dedicated unprivileged account, verifies
+liveness/readiness/metrics, checks the configured FD and stop-timeout limits, and stops it
+through systemd. It skips the runtime portion when PID 1 is not systemd, but still verifies
+unit syntax.
 
 ## Upgrade and rollback
 
@@ -102,6 +118,29 @@ Do not roll forward or roll back by moving a mutable `latest` pointer. Pin deplo
 specific release version and verified checksum. Practice the rollback procedure on a disposable
 host before relying on it during an incident.
 
+
+## Sustained SOCKS5 soak and SLO characterization
+
+Use `scripts/soak-socks5.py` only against a dedicated echo service reachable from the SSH
+server. Run it from a host with the same CPU/memory class, kernel, NIC, network path and
+systemd limits intended for production. The harness keeps the requested number of tunnels
+open, continuously verifies bidirectional payload integrity, samples RTT, and reports
+throughput, CPU, RSS and FD counts. It can write a JSON report for comparison between runs.
+
+Example six-hour run (choose concurrency and payload sizes to match the expected workload):
+
+```sh
+python3 scripts/soak-socks5.py \
+  --proxy-host 127.0.0.1 --proxy-port 3080 \
+  --target-host <test-echo-host> --target-port <test-echo-port> \
+  --duration-seconds 21600 --concurrency 128 --payload-bytes 65536 \
+  --pid <sshproxy-pid> --report-json soak-6h-64k.json
+```
+
+Repeat with a 1 MiB payload profile and the planned peak concurrency. Agree numeric
+throughput, p95/p99 RTT, error-rate, CPU, RSS and recovery SLOs before the run; the loopback
+CI numbers are not production thresholds. Record hardware, OS/kernel, SSH endpoint, network
+path, workload profile and the JSON report in the release acceptance record.
 
 ## Controlled capacity test
 

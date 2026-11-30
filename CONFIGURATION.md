@@ -108,7 +108,8 @@ four-line status bar at the bottom while the log scrolls above it:
   process uptime and memory.
 - **Line 4** is each listener with its active / total / failed connections.
 
-Ctrl+C and SIGTERM restore the terminal and exit (status 130 / 143). The bar is not
+Ctrl+C restores the terminal and exits with status 130. SIGTERM performs the same coordinated
+shutdown and exits with status 0 so systemd treats an intentional stop as successful. The bar is not
 drawn on terminals smaller than 40x8. Use `--no-ui` for plain log output; it is also
 off automatically when stderr is not a terminal (pipes, files, services) and with
 `--log-format systemd`. The totals are also exported on `/metrics` as

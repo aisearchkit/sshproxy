@@ -178,6 +178,8 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
       }
     };
   }
+  // Stop accepting immediately; existing connection tasks are drained below.
+  drop(listener);
   while let Some(result) = tasks.join_next().await {
     if let Err(error) = result {
       log::error!("HTTP connection task failed during shutdown: {error}");
