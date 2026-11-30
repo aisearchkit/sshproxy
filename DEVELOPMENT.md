@@ -53,6 +53,7 @@ The dependency audit script parses the full RustSec report, fails on all vulnera
 | `src/tunnel.rs` | Full-duplex copying, backpressure, half-close |
 | `src/async_close.rs` | Bounded close handshake abstraction |
 | `src/connect_log.rs`, `src/metrics.rs` | Connection reporting and metrics |
+| `src/trace.rs` | Process-wide request IDs and async task-local correlation context |
 
 The `Connector` trait is the seam between the protocol adapters and SSH. Tests should use deterministic fake connectors rather than requiring a live SSH server.
 
@@ -133,9 +134,14 @@ while 16 end-to-end tunnels are active. It also retains direct authentication, h
 1024/2048 tunnel load, two-hop forwarding, mismatch and invalid-key coverage. The TLS script is
 `scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
 
-SSH channel-open diagnostics correlate each request by a monotonically increasing ID. Debug
-logs distinguish proxy request admission, russh API submission, eventual server response, and
-late responses after the caller timed out. The Prometheus endpoint exports `sshproxy_ssh_channel_open_*`
-metrics: in-flight, started, confirmed, rejected, transport errors, proxy timeouts, late responses,
-and a round-trip duration histogram. The duration starts immediately before submitting the
-request to russh; it is not a packet-capture timestamp for the SSH wire write.
+SSH channel-open diagnostics correlate each request by a process-wide `trace=<id>` shared
+with its HTTP/SOCKS5 lifecycle and a separate SSH channel-open sequence number. Logs distinguish
+connector admission, russh API submission, eventual server response, and late responses after
+the caller timed out. Opens taking at least 500 ms and all non-confirmation outcomes are logged
+at info level with russh round-trip, connector, and request elapsed times; fast successful opens
+remain debug-level. The Prometheus endpoint exports `sshproxy_ssh_channel_open_*` metrics:
+in-flight, started, confirmed, rejected, transport errors, proxy timeouts, late responses, and
+a round-trip duration histogram. The duration starts immediately before submitting the request
+to russh; it is not a packet-capture timestamp for the SSH wire write. See
+[deployment operations](deploy/OPERATIONS.md#following-one-connection-through-the-logs) for
+the incident-analysis workflow.

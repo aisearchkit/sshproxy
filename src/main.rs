@@ -10,6 +10,7 @@ mod metrics;
 mod proxy_http;
 mod proxy_socks5;
 mod ssh_connector;
+mod trace;
 mod tunnel;
 mod ui;
 
