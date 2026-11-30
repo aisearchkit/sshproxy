@@ -97,6 +97,23 @@ pub struct Metrics {
   /// after their cooldown ends (to escalate a repeat offender), so a counter updated
   /// only on changes would keep reporting expired ones.
   ssh_poisoned_destinations: std::sync::Mutex<Option<Box<dyn Fn() -> usize + Send + Sync>>>,
+  ssh_channel_open_in_flight: AtomicI64,
+  ssh_channel_open_started_total: AtomicU64,
+  ssh_channel_open_confirmed_total: AtomicU64,
+  ssh_channel_open_rejected_total: AtomicU64,
+  ssh_channel_open_errors_total: AtomicU64,
+  ssh_channel_open_timeouts_total: AtomicU64,
+  ssh_channel_open_late_responses_total: AtomicU64,
+  ssh_channel_open_duration_count: AtomicU64,
+  ssh_channel_open_duration_sum_nanos: AtomicU64,
+  ssh_channel_open_duration_buckets: [AtomicU64; 9],
+}
+
+#[derive(Clone, Copy)]
+pub enum ChannelOpenOutcome {
+  Confirmed,
+  Rejected,
+  Error,
 }
 
 impl Metrics {
@@ -119,6 +136,16 @@ impl Metrics {
       tx_bytes: AtomicU64::new(0),
       rx_bytes: AtomicU64::new(0),
       ssh_poisoned_destinations: std::sync::Mutex::new(None),
+      ssh_channel_open_in_flight: AtomicI64::new(0),
+      ssh_channel_open_started_total: AtomicU64::new(0),
+      ssh_channel_open_confirmed_total: AtomicU64::new(0),
+      ssh_channel_open_rejected_total: AtomicU64::new(0),
+      ssh_channel_open_errors_total: AtomicU64::new(0),
+      ssh_channel_open_timeouts_total: AtomicU64::new(0),
+      ssh_channel_open_late_responses_total: AtomicU64::new(0),
+      ssh_channel_open_duration_count: AtomicU64::new(0),
+      ssh_channel_open_duration_sum_nanos: AtomicU64::new(0),
+      ssh_channel_open_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
     })
   }
 
@@ -169,6 +196,42 @@ impl Metrics {
   /// A (re)connection attempt failed; `streak` is how many have failed in a row.
   pub fn record_ssh_connect_failed(&self, streak: u32) {
     self.ssh_connect_failures.store(streak, ORD);
+  }
+
+  /// A russh direct-tcpip channel-open task has been submitted. It remains in-flight
+  /// after the proxy caller times out until russh receives a reply or the session dies.
+  pub fn record_ssh_channel_open_started(&self) {
+    self.ssh_channel_open_started_total.fetch_add(1, ORD);
+    self.ssh_channel_open_in_flight.fetch_add(1, ORD);
+  }
+
+  pub fn record_ssh_channel_open_timed_out(&self) {
+    self.ssh_channel_open_timeouts_total.fetch_add(1, ORD);
+  }
+
+  pub fn record_ssh_channel_open_late_response(&self) {
+    self.ssh_channel_open_late_responses_total.fetch_add(1, ORD);
+  }
+
+  /// Records the server's eventual answer, not the proxy caller's timeout. This
+  /// distinction makes a late answer visible in both the timeout and latency data.
+  pub fn record_ssh_channel_open_finished(&self, elapsed: Duration, outcome: ChannelOpenOutcome) {
+    self.ssh_channel_open_in_flight.fetch_sub(1, ORD);
+    match outcome {
+      ChannelOpenOutcome::Confirmed => self.ssh_channel_open_confirmed_total.fetch_add(1, ORD),
+      ChannelOpenOutcome::Rejected => self.ssh_channel_open_rejected_total.fetch_add(1, ORD),
+      ChannelOpenOutcome::Error => self.ssh_channel_open_errors_total.fetch_add(1, ORD),
+    };
+    self.ssh_channel_open_duration_count.fetch_add(1, ORD);
+    self
+      .ssh_channel_open_duration_sum_nanos
+      .fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, ORD);
+    const BOUNDS_MS: [u64; 9] = [10, 50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000];
+    for (bucket, bound_ms) in self.ssh_channel_open_duration_buckets.iter().zip(BOUNDS_MS) {
+      if elapsed <= Duration::from_millis(bound_ms) {
+        bucket.fetch_add(1, ORD);
+      }
+    }
   }
 
   /// Bytes written into the tunnel (client -> destination).
@@ -294,6 +357,79 @@ impl Metrics {
       "Destinations currently blocked locally because they crashed the SSH session (non-UTF-8 rejection reason).",
       "gauge",
       poisoned_now.to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_in_flight",
+      "SSH direct-tcpip channel-open requests still awaiting the SSH server, including requests whose proxy caller timed out.",
+      "gauge",
+      self.ssh_channel_open_in_flight.load(ORD).max(0).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_started_total",
+      "Total SSH direct-tcpip channel-open requests submitted to russh.",
+      "counter",
+      self.ssh_channel_open_started_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_confirmed_total",
+      "Total SSH direct-tcpip channel-open requests confirmed by the SSH server.",
+      "counter",
+      self.ssh_channel_open_confirmed_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_rejected_total",
+      "Total SSH direct-tcpip channel-open requests explicitly rejected by the SSH server.",
+      "counter",
+      self.ssh_channel_open_rejected_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_errors_total",
+      "Total SSH direct-tcpip channel-open requests ending in a transport or russh error.",
+      "counter",
+      self.ssh_channel_open_errors_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_timeouts_total",
+      "Total proxy-side SSH channel-open waits that exceeded proxy.connect_timeout.",
+      "counter",
+      self.ssh_channel_open_timeouts_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_open_late_responses_total",
+      "Total SSH channel-open responses received after the proxy caller stopped waiting.",
+      "counter",
+      self.ssh_channel_open_late_responses_total.load(ORD).to_string(),
+    );
+    const OPEN_BUCKETS_MS: [u64; 9] = [10, 50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000];
+    let _ = writeln!(
+      out,
+      "# HELP sshproxy_ssh_channel_open_duration_seconds SSH channel-open round-trip duration from russh submission to server response.\n# TYPE sshproxy_ssh_channel_open_duration_seconds histogram"
+    );
+    for (bucket, bound_ms) in self.ssh_channel_open_duration_buckets.iter().zip(OPEN_BUCKETS_MS) {
+      let _ = writeln!(
+        out,
+        "sshproxy_ssh_channel_open_duration_seconds_bucket{{le=\"{}\"}} {}",
+        bound_ms as f64 / 1000.0,
+        bucket.load(ORD)
+      );
+    }
+    let duration_count = self.ssh_channel_open_duration_count.load(ORD);
+    let _ = writeln!(
+      out,
+      "sshproxy_ssh_channel_open_duration_seconds_bucket{{le=\"+Inf\"}} {duration_count}"
+    );
+    let _ = writeln!(out, "sshproxy_ssh_channel_open_duration_seconds_count {duration_count}");
+    let _ = writeln!(
+      out,
+      "sshproxy_ssh_channel_open_duration_seconds_sum {}",
+      self.ssh_channel_open_duration_sum_nanos.load(ORD) as f64 / 1_000_000_000.0
     );
     write_metric(
       &mut out,
@@ -532,6 +668,45 @@ mod endpoint_tests {
     let ready = get(addr, "/readyz").await;
     assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     assert!(ready.ends_with("ready\n"), "{ready}");
+
+    stop(shutdown, server).await;
+  }
+
+  #[tokio::test]
+  async fn channel_open_metrics_distinguish_timeout_from_late_server_response() {
+    let metrics = Metrics::new();
+    metrics.record_ssh_channel_open_started();
+    metrics.record_ssh_channel_open_timed_out();
+    metrics.record_ssh_channel_open_late_response();
+    metrics.record_ssh_channel_open_finished(Duration::from_millis(200), ChannelOpenOutcome::Confirmed);
+    let (addr, shutdown, server) = start_metrics_server(metrics).await;
+
+    let response = get(addr, "/metrics").await;
+    assert!(response.contains("sshproxy_ssh_channel_open_in_flight 0"), "{response}");
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_started_total 1"),
+      "{response}"
+    );
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_confirmed_total 1"),
+      "{response}"
+    );
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_timeouts_total 1"),
+      "{response}"
+    );
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_late_responses_total 1"),
+      "{response}"
+    );
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_duration_seconds_bucket{le=\"0.25\"} 1"),
+      "{response}"
+    );
+    assert!(
+      response.contains("sshproxy_ssh_channel_open_duration_seconds_count 1"),
+      "{response}"
+    );
 
     stop(shutdown, server).await;
   }
