@@ -1,23 +1,19 @@
-## sshproxy 0.0.2 — Reliability and operations hardening
+## sshproxy 0.0.3 — Request tracing and connection diagnostics
 
-This release strengthens tunnel lifecycle handling, fault recovery, observability and operational validation.
+This release makes individual proxy requests traceable across protocol handling, SSH channel establishment, and tunnel teardown, so slow or failed connections can be diagnosed from correlated logs rather than timestamps alone.
 
 ### Highlights
 
-- Graceful SIGTERM shutdown: stop accepting new connections, drain established HTTP CONNECT and SOCKS5 tunnels, and enforce a 30-second hard-exit deadline.
-- Stronger SSH recovery and channel-open accounting, including bounded outstanding requests, late-response handling and latency/in-flight metrics.
-- Expanded real OpenSSH and TLS fault-injection coverage: daemon restarts, active tunnel loss, Jump Host outage/recovery, `tc netem`, TLS `close_notify`, TCP FIN/RST, and 1024/2048-tunnel load.
-- Low-file-descriptor exhaustion/recovery tests and real systemd service validation.
-- Prometheus rule validation and an end-to-end Alertmanager webhook delivery smoke test.
-- New SOCKS5 soak harness reporting throughput, RTT, CPU, RSS and FD usage.
-- Updated development/agent guidance, issue and PR templates, deployment instructions and production-readiness acceptance documentation.
+- Assign a process-wide `trace=<id>` to each HTTP forward, HTTP CONNECT, and SOCKS5 request. The same ID follows the request into SSH channel-open work and tunnel completion/error logs.
+- Log slow SSH channel opens (500 ms or longer) at info level, with separate connector-admission, russh round-trip, connector-total, and end-to-end request timings. Fast successful opens remain debug-level to avoid normal log noise.
+- Make late channel-open confirmations/rejections after caller timeout visible and explicitly report orphan-channel cleanup.
+- Record SOCKS5 negotiation and HTTP CONNECT client-upgrade wait durations, alongside tunnel lifetime, bidirectional byte counts, first EOF direction, and I/O errors.
+- Document a trace-based incident investigation workflow and explain which timing boundaries require packet capture on the SSH server to narrow further.
 
-### Build artifacts
+### Validation
 
-Prebuilt archives are provided for Linux (x86_64 and aarch64, GNU and musl), macOS (Intel and Apple Silicon), and Windows (x86_64). Each archive has a matching `.sha256` checksum file.
+The merged change passed GitHub CI, including formatting, Clippy, unit tests, dependency audit, graceful-shutdown and systemd checks, Prometheus/Alertmanager smoke tests, and real OpenSSH/TLS/network-fault/low-FD/reconnect/1024-and-2048-tunnel integration tests.
 
-### Production readiness
+These checks improve observability but do not replace a production-equivalent 6–24 hour soak, production throughput/latency SLO acceptance, or verification of the deployment's real alert receiver. This release does not claim Production Ready. See [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.3/PRODUCTION_READINESS.md).
 
-The automated and local integration checks are not a substitute for a production-equivalent 6–24 hour soak, production throughput/latency SLO acceptance, or validation of the deployment's real alert receiver. This release does not claim Production Ready. See [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.2/PRODUCTION_READINESS.md).
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.1...v0.0.2
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.2...v0.0.3
