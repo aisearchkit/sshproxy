@@ -56,6 +56,13 @@ async def stalled_handler(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     accepted: asyncio.Event, release: asyncio.Event,
 ):
+    # Keep the target's receive window deliberately small. sshd can then no
+    # longer absorb an entire default SSH channel window into its TCP send
+    # buffer before it must stop consuming SSH channel data.
+    import socket
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     accepted.set()
     try:
         # Intentionally do not read: eventually the SSH channel window and TCP
@@ -107,6 +114,9 @@ async def bulk_echo(args, stop: asyncio.Event, stats: dict, index: int):
 
 async def bulk_stalled(args, accepted: asyncio.Event, started: asyncio.Event):
     _reader, writer, _ = await socks_connect(args.proxy_host, args.proxy_port, args.target_host, args.stall_port)
+    # Buffer substantially more than the default SSH channel window locally so
+    # the sender can exhaust peer window credit before asyncio pauses this writer.
+    writer.transport.set_write_buffer_limits(high=16 * 1024 * 1024, low=8 * 1024 * 1024)
     pending_drain = None
     try:
         # Continue until asyncio's local TCP writer actually pauses. A drain

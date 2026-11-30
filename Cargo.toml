@@ -105,3 +105,8 @@ panic = "abort"
 
 # Disable incremental compilation for release builds
 incremental = false
+
+# Keep the upstream russh 0.65.4 scheduling behavior unchanged while adding
+# opt-in, request-correlated diagnostics for Session queue and flow-control timing.
+[patch.crates-io]
+russh = { path = "vendor/russh" }
