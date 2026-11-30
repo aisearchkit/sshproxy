@@ -406,7 +406,10 @@ pub struct Connector {
 /// is busy that way stops answering keepalives and gets (correctly, but pointlessly)
 /// torn down. Entries exist only while a request is in flight, so the map cannot grow
 /// beyond the number of outstanding requests.
-const MAX_PENDING_OPEN_REQUESTS: usize = 1024;
+// Keep enough headroom for the validated 2048-channel burst, while bounding
+// outstanding opens if a remote sshd stops answering.
+const MAX_PENDING_OPEN_REQUESTS: usize = 4096;
+const _: () = assert!(MAX_PENDING_OPEN_REQUESTS >= 2048);
 
 #[derive(Default)]
 struct PendingOpenState {
@@ -1755,7 +1758,7 @@ mod pending_open_tests {
   }
 
   #[test]
-  fn outstanding_open_requests_are_globally_bounded_and_slots_release_capacity() {
+  fn outstanding_open_requests_allow_2048_burst_and_remain_globally_bounded() {
     let pending = Arc::new(PendingOpens::default());
     let mut slots = Vec::new();
     for index in 0..MAX_PENDING_OPEN_REQUESTS {

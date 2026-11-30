@@ -98,10 +98,10 @@ SSH server (not merely from the client machine). Start with a small count, then 
 python3 scripts/stress-socks5.py \
   --proxy-host 127.0.0.1 --proxy-port 3080 \
   --target-host <test-echo-host> --target-port <test-echo-port> \
-  --connections 1024 --concurrency 1024 --payload-bytes 65536 --pid <sshproxy-pid>
+  --connections 1024 --concurrency 1024 --payload-bytes 65536 --hold-seconds 5 --pid <sshproxy-pid>
 ```
 
 The harness verifies SOCKS5 negotiation, CONNECT replies and exact echoed payloads. It
 reports successful/failed connections, throughput, p50/p95/p99 setup-plus-transfer latency,
-and (on Linux with `--pid`) before/after RSS, peak RSS, CPU time and open FD counts. Run it
+and (on Linux with `--pid`) before/after RSS, sampled peak RSS, start/peak/end FD counts and CPU time. It waits one second after completion for SSH channel-close handshakes before recording the end FD count. `--hold-seconds` keeps each verified tunnel open to measure sustained concurrency rather than only short-lived connection churn. Run it
 only against infrastructure explicitly provisioned for load testing.

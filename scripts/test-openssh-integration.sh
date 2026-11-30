@@ -11,6 +11,7 @@ done
 [[ -x "$binary" ]] || { echo "debug binary not found; run cargo build first" >&2; exit 1; }
 
 work="$(mktemp -d)"
+if [[ "$(ulimit -n)" -lt 8192 ]]; then ulimit -n 8192; fi
 chmod 755 "$work"
 proxy_pid=""
 sshd_pids=()
@@ -73,7 +74,7 @@ AllowTcpForwarding yes
 PermitOpen any
 LogLevel VERBOSE
 CONFIG
-  root_cmd "$sshd_bin" -D -e -f "$config" >"$work/sshd-${name}.log" 2>&1 &
+  root_cmd bash -c 'ulimit -n 16384; exec "$@"' _ "$sshd_bin" -D -e -f "$config" >"$work/sshd-${name}.log" 2>&1 &
   local launcher_pid=$!
   for _ in $(seq 1 100); do
     if python3 - "$port" <<'PY' >/dev/null 2>&1
@@ -100,18 +101,22 @@ PY
 # Deterministic TCP echo target, reachable from sshd's network namespace.
 echo_port="$(free_port)"
 python3 - "$echo_port" <<'PY' >"$work/echo.log" 2>&1 &
-import socketserver,sys
-class Echo(socketserver.BaseRequestHandler):
-    def handle(self):
-        while True:
-            data=self.request.recv(65536)
-            if not data: return
-            self.request.sendall(data)
-class Server(socketserver.ThreadingTCPServer):
-    allow_reuse_address=True
-    daemon_threads=True
-Server(('127.0.0.1',int(sys.argv[1])),Echo).serve_forever()
+import asyncio,sys
+async def handle(reader,writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    finally:
+        writer.close()
+        try: await writer.wait_closed()
+        except OSError: pass
+async def main():
+    server=await asyncio.start_server(handle,'127.0.0.1',int(sys.argv[1]),backlog=8192)
+    async with server: await server.serve_forever()
+asyncio.run(main())
 PY
+
 echo_pid=$!
 
 ssh_port_1="$(free_port)"
@@ -126,7 +131,7 @@ write_config() {
 proxy:
   socks5:
     listen: 127.0.0.1:${socks_port}
-  max_connections: 64
+  max_connections: 4096
 ssh:
   user: ${user}
   identity_file: ${key}
@@ -198,9 +203,32 @@ wait_log "$log" 'Established SSH session #1' 'direct SSH session'
 probe_socks
 echo "PASS: direct OpenSSH public-key authentication, host-key pin and SOCKS5 tunnel"
 
-# Stop the daemon; the proxy must reconnect when the same pinned host returns.
+# Exercise real, simultaneously open SSH direct-tcpip channels at the requested scale.
+for count in 1024 2048; do
+  echo "Running ${count}-concurrent real SSH tunnel load test..."
+  python3 "$repo_root/scripts/stress-socks5.py" \
+    --proxy-port "$socks_port" --target-host 127.0.0.1 --target-port "$echo_port" \
+    --connections "$count" --concurrency "$count" --payload-bytes 4096 \
+    --hold-seconds 5 --timeout 180 --pid "$proxy_pid"
+done
+
+# Keep established tunnels active while abruptly killing the SSH daemon. Every
+# tunnel must observe EOF/reset, then a new session must recover and serve new work.
+active_ready="$work/active-ready"
+python3 "$repo_root/scripts/test-active-tunnel-drop.py" \
+  --proxy-port "$socks_port" --target-port "$echo_port" \
+  --connections 32 --timeout 15 --ready-file "$active_ready" >"$work/active-drop.log" 2>&1 &
+active_pid=$!
+for _ in $(seq 1 200); do
+  [[ -s "$active_ready" ]] && break
+  kill -0 "$active_pid" 2>/dev/null || { cat "$work/active-drop.log" >&2; exit 1; }
+  sleep .05
+done
+[[ -s "$active_ready" ]] || { cat "$work/active-drop.log" >&2; echo 'active tunnel setup timed out' >&2; exit 1; }
 root_cmd pkill -KILL -u "$ssh_user" sshd 2>/dev/null || true
-root_cmd kill "${sshd_pids[0]}"
+root_cmd kill -KILL "${sshd_pids[0]}"
+if ! wait "$active_pid"; then cat "$work/active-drop.log" >&2; exit 1; fi
+cat "$work/active-drop.log"
 for _ in $(seq 1 100); do
   root_cmd kill -0 "${sshd_pids[0]}" 2>/dev/null || break
   sleep .05
