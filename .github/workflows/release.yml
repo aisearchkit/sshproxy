@@ -137,4 +137,8 @@ jobs:
             ${{ env.APP }}-*.zip.sha256
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          # Every matrix job uploads assets to the same release. Use the same
+          # curated notes file from each job instead of generating/appending PR
+          # notes independently in parallel (which duplicates the release body).
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false

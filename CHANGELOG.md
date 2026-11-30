@@ -1,50 +1,41 @@
-## [Unreleased]
-
-### Added
-- Add low-`RLIMIT_NOFILE` exhaustion/recovery tests, real HTTP CONNECT and SOCKS5 SIGTERM drain plus 30-second hard-exit tests, systemd runtime smoke tests, Prometheus rule validation and Alertmanager webhook delivery tests, and a configurable sustained SOCKS5 soak/report harness.
-- Stop HTTP, SOCKS5 and metrics listeners immediately on shutdown while existing tunnels drain; return success for handled SIGTERM so systemd records intentional stops as clean.
-- Instrument SSH channel-open submission/round-trip time, per-destination in-flight count, outstanding gauge, timeouts, late responses, outcomes and Prometheus latency histogram buckets.
-- Add real TLS-over-SOCKS5/SSH integration coverage for exact 1 KiB/64 KiB/1 MiB payloads, 24 concurrent TLS tunnels, bidirectional close_notify, TCP FIN without close_notify and TCP RST.
-- Inject loopback delay/jitter/packet loss with `tc netem`; exercise active tunnels through three repeated SSH daemon restart cycles and a separate active Jump Host outage/recovery.
-- Raise the bounded outstanding SSH channel-open limit from 1024 to 4096 after real 2048-tunnel load exposed the previous cap; the higher cap remains finite.
-- Real OpenSSH fault injection for 32 active tunnels during abrupt sshd loss, automatic reconnect, and 1024/2048 simultaneous tunnel load with peak FD/RSS sampling.
-- A disposable OpenSSH integration harness in CI covering public-key authentication, pinned host keys, direct SOCKS5 forwarding, repeated sshd restart/reconnect with FD checks, active Jump Host loss/recovery, TLS fault cases under `tc netem`, two-hop jump-host forwarding, target and jump-host key-mismatch rejection, and unauthorized client-key rejection. CI installs `iproute2`; the harness reports an explicit skip if the runner lacks network-administration capability.
-- Production readiness acceptance matrix covering security, fault recovery, capacity, real OpenSSH integration, operations, and release verification.
-- Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard, a cross-protocol shared-connection-limit/permit-release regression test, process-level SIGINT/SIGTERM drain smoke tests, liveness/readiness endpoints, Prometheus alert rules, a hardened systemd unit, deployment/rollback guidance, a concurrent SOCKS5 load-test harness, systemd deployment and Prometheus alert examples, and Dependabot update checks.
-
 # Changelog
 
-## Unreleased
+All notable changes to this project are documented in this file.
 
-## 0.0.2 — reliability and operations hardening (2026-11-30)
+## [Unreleased]
+
+## [0.0.2] — reliability and operations hardening (2026-11-30)
 
 ### Added
-- Add low-`RLIMIT_NOFILE` exhaustion/recovery tests, real HTTP CONNECT and SOCKS5 SIGTERM drain plus 30-second hard-exit tests, systemd runtime smoke tests, Prometheus rule validation and Alertmanager webhook delivery tests, and a configurable sustained SOCKS5 soak/report harness.
-- Instrument SSH channel-open submission/round-trip time, per-destination in-flight count, outstanding gauge, timeouts, late responses, outcomes and Prometheus latency histogram buckets.
-- Add real TLS-over-SOCKS5/SSH integration coverage for exact 1 KiB/64 KiB/1 MiB payloads, 24 concurrent TLS tunnels, bidirectional close_notify, TCP FIN without close_notify and TCP RST.
-- Inject loopback delay/jitter/packet loss with `tc netem`; exercise active tunnels through repeated SSH daemon restart cycles and Jump Host outage/recovery.
-- Add real OpenSSH coverage for abrupt sshd loss, automatic reconnect, 1024/2048 simultaneous tunnels, low-FD recovery, and systemd/Prometheus operational checks.
+- Add low-`RLIMIT_NOFILE` exhaustion and recovery coverage, including recovery after `EMFILE` without a process crash or accept-loop busy spin.
+- Add graceful shutdown coverage for active HTTP CONNECT and SOCKS5 tunnels, including the 30-second hard-exit deadline.
+- Add real systemd runtime checks for service startup, health/readiness, metrics, journald output and clean SIGTERM handling.
+- Validate production Prometheus rules with `promtool` and exercise Prometheus-to-Alertmanager webhook delivery.
+- Add a configurable SOCKS5 soak harness reporting throughput, RTT, CPU, RSS, file descriptors and machine-readable JSON results.
+- Add end-to-end TLS-over-SOCKS5/SSH tests for payload integrity, concurrent tunnels, bidirectional `close_notify`, TCP FIN without `close_notify`, and TCP RST.
+- Add network fault injection with `tc netem`, repeated SSH daemon restarts, Jump Host outage/recovery, and two-hop forwarding and host-key rejection coverage.
+- Add SSH channel-open latency, in-flight, timeout, late-response and outcome metrics.
+- Raise the bounded outstanding SSH channel-open limit to 4096 after 2048-tunnel load testing exposed the previous limit; the limit remains finite.
+- Add contributor and agent development guidance, protocol testing skills, issue/PR templates, and production-readiness acceptance documentation.
 
 ### Reliability
-
-- Recovery probes for temporarily blocked destinations now release their in-flight slot when a client request is cancelled. Probe ownership tokens prevent stale completions from clearing a newer poison record.
-- SSH recovery waits now subscribe safely to generation notifications and only retry on a replacement session, preventing missed wakeups and repeated channel-open attempts against a dead session.
-- Preserve per-destination timed-out SSH channel-open state until every outstanding open has completed, preventing a late response from unblocking unrelated timed-out requests.
-- Stop accepting new HTTP, SOCKS5 and metrics connections as soon as shutdown begins; retain established tunnels during graceful drain and enforce the 30-second hard process-exit deadline.
+- Release per-destination in-flight slots when cancelled recovery probes finish; use ownership tokens to prevent stale completions from clearing newer poison records.
+- Subscribe safely to SSH generation notifications and retry only after a replacement session is available.
+- Preserve timed-out SSH channel-open state until every outstanding open completes, preventing late responses from unblocking unrelated requests.
+- Stop accepting new HTTP, SOCKS5 and metrics connections when shutdown begins; allow established tunnels to drain before enforcing the 30-second process-exit deadline.
 - Return a successful exit status for handled SIGTERM so systemd records intentional service stops correctly.
-- Added full-duplex backpressure regression coverage across 1-byte through 32 KiB copy buffers, with large payloads and half-close in both directions.
-- Added live SOCKS5 and HTTP CONNECT regression coverage for upstream connection failures, early client disconnect, bidirectional transfer, and clean half-close handling.
+- Add full-duplex backpressure and half-close regression coverage across copy-buffer sizes from 1 byte through 32 KiB.
+- Cover upstream connection failures, early client disconnects, bidirectional transfer and half-close behavior for HTTP CONNECT and SOCKS5.
 
 ### Diagnostics and operations
-
-- Add contributor/agent guidance, protocol testing and issue-triage skills, and structured GitHub issue/PR templates; remove the obsolete Copilot-specific instructions file.
-- Validate all seven production Prometheus alert rules with `promtool`; exercise Prometheus-to-Alertmanager delivery to a local webhook.
-- Validate the hardened systemd service under a real systemd manager, including health/readiness/metrics and clean SIGTERM stop.
-- Add a sustained SOCKS5 soak tool reporting throughput, RTT, CPU, RSS, FD usage and machine-readable JSON results.
+- Distinguish SSH-session invalidation from peer/network resets, unexpected EOF, broken pipe and short upstream-first closes that can explain TLS `UNEXPECTED_EOF` reports.
+- Validate all seven production Prometheus alert rules and exercise delivery to a local Alertmanager webhook.
+- Validate the hardened systemd service under a real systemd manager, including health, readiness, metrics and clean SIGTERM stop.
+- Add deployment, rollback, monitoring and production-readiness guidance.
 
 **Validation note:** automated and local integration tests do not replace a production-equivalent 6–24 hour soak, production SLO acceptance, or verification of the deployment's real alert receiver. See `PRODUCTION_READINESS.md`; this release does not claim Production Ready.
 
-## 0.0.1 — initial public release
+## [0.0.1] — initial public release
 
 ### Breaking changes
 
