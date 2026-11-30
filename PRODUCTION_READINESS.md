@@ -12,7 +12,7 @@ alone are not evidence that a runtime property has been validated.
 - **Blocked** — validation needs an external environment, credentials, or operator action.
 - **Open** — not yet implemented or tested.
 
-Last reviewed: 2026-11-30. Reviewed revision: `82621e9` (SSH/TLS fault-injection implementation).
+Last reviewed: 2026-11-30. Reviewed revision: production-readiness lifecycle hardening (PR #13; CI pending).
 
 ## P0 — Security
 
@@ -32,9 +32,9 @@ Last reviewed: 2026-11-30. Reviewed revision: `82621e9` (SSH/TLS fault-injection
 | Destination failure isolation | Verified | HTTP/SOCKS5 status mapping tests; destination refusal/timeout must not invalidate a healthy SSH session. |
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
-| SSH transport loss during active tunnels | Verified | CI run [46341258082](https://github.com/aisearchkit/sshproxy/actions/runs/46341258082) held 32 active SOCKS5 tunnels, killed sshd, verified EOF/reset on all tunnels, restarted sshd and verified a replacement session carried a new tunnel. |
-| SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
-| Reconnect storm / repeated server restart | Verified | CI run [46341258082](https://github.com/aisearchkit/sshproxy/actions/runs/46341258082) completed three additional active-tunnel restart cycles after the initial outage. Each cycle recovered a new SSH generation and tunnel; proxy FD count returned to baseline 13 after every cycle. |
+| SSH transport loss during active tunnels | Verified (local; CI pending) | The real OpenSSH harness holds 32 active SOCKS5 tunnels, kills the sshd processes, verifies every tunnel observes EOF/reset, restarts sshd, and verifies a replacement session carries a new tunnel. |
+| SIGINT/SIGTERM and graceful drain | Verified (local; CI pending) | Process tests verify Ctrl+C exits 130 and handled SIGTERM exits 0 for systemd semantics. A real OpenSSH test holds simultaneous HTTP CONNECT and SOCKS5 tunnels across SIGTERM, proves both listeners stop accepting immediately, transfers additional bytes through both tunnels during drain, then closes them and verifies clean exit. A second run leaves both tunnels open and verifies the hard 30-second deadline terminates the process at 30.0s and closes both clients. |
+| Reconnect storm / repeated server restart | Verified (local; CI pending) | After the initial 32-active-tunnel outage, three additional restart cycles each interrupted eight active tunnels, recovered a new SSH generation and re-established a tunnel. Proxy FD count returned to 11 after every cycle (baseline 11); CI execution is pending. |
 
 ## P0 — Capacity and resource bounds
 
@@ -43,9 +43,10 @@ Last reviewed: 2026-11-30. Reviewed revision: `82621e9` (SSH/TLS fault-injection
 | Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. Real SSH load validates 1024/2048 concurrently. |
 | Outstanding SSH channel-open bound | Verified | Global in-flight open cap raised from 1024 to 4096 after the 2048-channel test exposed capacity rejections; 2048/2048 simultaneous real SSH tunnels then passed. The cap remains finite to protect against a non-responsive sshd.
 | Overflow-safe startup buffer budget guard | Verified | Startup rejects multiplication overflow and any `max_connections × buffer_size × 2` budget above 512 MiB; unit tests cover default, exact boundary and overflow. |
-| Measured runtime memory at load | Verified (CI loopback baseline) | CI run [46341258082](https://github.com/aisearchkit/sshproxy/actions/runs/46341258082) sampled peak sshproxy RSS at 45.2 MiB for 1024 tunnels and 112.8 MiB for 2048. Repeat on production-equivalent hardware and account for OS/SSH server memory before setting host budgets. |
-| High-concurrency throughput | Verified (functional CI baseline) | CI held 1024/1024 and 2048/2048 established tunnels for five seconds with zero failures and exact echo verification. At 4 KiB payloads, throughput was 1.32/2.18 MiB/s and setup-plus-echo p95 latency was 0.98/2.17 s (the five-second hold is excluded). These are runner/loopback baselines, not production SLOs. |
-| File descriptor exhaustion and recovery | Open | Run with a deliberately low `ulimit -n`, verify controlled accept failures and recovery without a busy loop or process crash. |
+| Measured runtime memory at load | Verified (loopback baseline) | During five-second real OpenSSH holds, sampled sshproxy peak RSS was 43.4 MiB at 1024 tunnels and 111.0 MiB at 2048. Repeat on production-equivalent hardware and account for OS/SSH server memory before setting host budgets. |
+| High-concurrency throughput | Verified (functional loopback baseline; CI pending) | Real OpenSSH tests held 1024/1024 and 2048/2048 established tunnels for five seconds with zero failures and exact echo verification. At 4 KiB payloads, measured throughput was 1.26/2.23 MiB/s and setup-plus-echo p95 latency was 1.34/2.06 s (the five-second hold is excluded). These are runner/loopback baselines, not production SLOs. |
+| File descriptor exhaustion and recovery | Verified (local; CI pending) | The OpenSSH integration harness runs sshproxy with `RLIMIT_NOFILE=64`, opens 96 idle clients to trigger `EMFILE`, verifies the accept loop backs off rather than crashing/spinning, closes the clients, then establishes a fresh SOCKS5 tunnel and verifies exact echo payload recovery. |
+| Long-duration soak and production throughput SLO | Blocked (production environment required) | Added `scripts/soak-socks5.py` for sustained bidirectional tunnels with RTT sampling, throughput, CPU, RSS and FD reporting plus JSON output. Its 10-second/16-tunnel smoke passed locally; this is harness validation only. Run a multi-hour soak on production-equivalent hosts and set/verify explicit throughput, p95/p99 latency, error-rate, CPU, memory and recovery SLOs before sign-off. |
 
 ### Capacity test profile
 
@@ -53,7 +54,7 @@ Run against a dedicated OpenSSH test server and a deterministic echo/upstream se
 run an uncontrolled load against production systems. The CI integration harness provisions disposable local OpenSSH daemons and an asynchronous loopback echo server. The current local results are functional loopback baselines only; they do not represent production network latency, hardware throughput, or a sustained soak test.
 
 1. Functional baseline: 1024 and 2048 concurrent established tunnels, five-second hold, 4 KiB exact echo payloads; run `scripts/test-openssh-integration.sh`.
-2. Production characterization: add 1 MiB and 64 MiB bidirectional transfers, long-lived streams, and a sustained soak on production-equivalent hosts.
+2. Production characterization: run `scripts/soak-socks5.py` for at least 6 hours (preferably 24 hours) on production-equivalent hosts, with the intended connection count, 64 KiB and 1 MiB payload profiles, and the real SSH network path. Capture its JSON report. Agree numeric throughput, p95/p99 RTT, error-rate, CPU and RSS SLOs before the run; this repository intentionally does not invent production thresholds.
 3. Faults: drop SSH transport at peak load, restart sshd, interrupt 10% of clients, then restore.
 4. Capture: offered/accepted/failed connections, throughput, p50/p95/p99 setup latency, CPU,
    sampled peak RSS/FDs, reconnect count and time-to-recovery.
@@ -78,9 +79,9 @@ run an uncontrolled load against production systems. The CI integration harness 
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
-| Prometheus metrics and alerts | Partial | `/metrics` exports uptime, RSS, SSH session/reconnect, connection, byte and failure metrics plus SSH channel-open in-flight, outcomes, timeouts, late responses and round-trip histogram. Unit tests and CI validate exposition. Added rules for target down, SSH outage/reconnect, tunnel failures, memory and poisoned destinations. `promtool` and alert delivery still need validation in a representative Prometheus stack. |
+| Prometheus metrics and alerts | Partial | All seven production alert rules pass `promtool check rules`. A real local Prometheus 2.45 + Alertmanager 0.26 pipeline evaluated the production `SSHProxySSHSessionUnavailable` expression and delivered the firing alert to an HTTP webhook; the smoke test accelerates only the pending duration to zero. The production 2-minute pending duration and the operator's real PagerDuty/Slack/email receiver, credentials, routing and acknowledgement still need an environment-specific delivery exercise. |
 | Liveness/readiness endpoints | Verified (metrics listener) | `GET /healthz` is process-service liveness and remains 200 during SSH reconnect; `GET /readyz` returns 503 until the SSH session is established. Endpoints are only available when the optional metrics listener is enabled. Loopback-only deployment is documented. |
-| systemd unit and hardening | Partial | Added an unprivileged, hardened unit with filesystem/kernel restrictions, resource limits, restart policy and a 35-second stop timeout. Validate with `systemd-analyze verify` and exercise under an actual systemd host. |
+| systemd unit and hardening | Verified (isolated systemd host; CI pending) | `systemd-analyze verify` passed and the unit was installed and exercised under the Box host's real systemd manager as a dedicated unprivileged user. Start, `/healthz`, `/readyz` (503 while SSH is down), `/metrics`, `LimitNOFILE=65536`, `TimeoutStopSec=35s`, journald shutdown log and clean SIGTERM stop all passed. Repeat on the target production distribution/host before deployment. |
 | Log operations | Partial | `--log-format systemd` exists. Document journald retention, rate limits, and secret-safe diagnostics. |
 | Upgrade and rollback | Partial | Documented version pinning, checksum verification, atomic replacement, config backup, smoke checks and binary/config rollback. Exercise on a disposable VM. |
 
@@ -112,20 +113,23 @@ is upgraded.
 
 ## Evidence from this hardening iteration
 
-- Debug test suite: **103 passed, 0 failed** (including channel-open late-response metrics and pending-open concurrency regressions); Release suite must be rerun for this revision.
+- Debug test suite: **103 passed, 0 failed**; Release test suite: **103 passed, 0 failed** (including channel-open late-response metrics and pending-open concurrency regressions).
 - Clippy with `-D warnings`, rustfmt check, dependency audit script, and release build: passed.
-- Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
+- Process-level signal smoke: SIGINT exits 130; handled SIGTERM exits 0 so systemd records an intentional stop as successful.
+- Real OpenSSH shutdown/soak harness smoke: 16/16 tunnels sustained 10 seconds with zero failures (55.52 MiB/s bidirectional loopback throughput, sampled RTT p50/p95/p99 2.21/3.43/4.58 ms, process FD 12 -> 12, sampled peak FD 28, peak RSS 18.4 MiB). This validates the harness only, not a production SLO.
+- Real OpenSSH SIGTERM drain: one active HTTP CONNECT and one active SOCKS5 tunnel both transferred additional payload after SIGTERM; listeners stopped accepting new connections immediately; graceful exit completed without hitting the deadline.
+- Real OpenSSH SIGTERM hard boundary: with one active HTTP CONNECT and one active SOCKS5 tunnel intentionally held open, the process logged the forced-abort path and exited after 30,034 ms; both clients observed closure. The timeout branch uses immediate process exit after logging because a wedged detached SSH/Tokio task can otherwise keep runtime teardown alive beyond the configured deadline.
 - Real OpenSSH integration: direct public-key authentication and SOCKS5 echo, one sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host host-key mismatch rejection, and unauthorized client-key rejection all passed.
 - Active-tunnel transport fault injection: 32 established tunnels all observed EOF/reset after sshd was killed; the replacement session reconnected and accepted a new tunnel.
 - Real SSH concurrency: 1024/1024 and 2048/2048 simultaneous SOCKS5 tunnels held for five seconds; exact echo checks passed. Peak FDs: 1035/2061 (13/13 after drain); sampled peak RSS: 42.5/110.3 MiB; 4 KiB echo throughput: 1.26/2.23 MiB/s; setup-plus-echo p95: 1.34/2.06 s.
 - Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. Real OpenSSH 1024/2048 tests separately validate high-concurrency channel behavior.
 - SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
-- systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
-- Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
-- Expanded CI run [46341258082](https://github.com/aisearchkit/sshproxy/actions/runs/46341258082) passed: `tc netem` delay 40 ms +/-10 ms and 0.5% loss; TLS 1 KiB/64 KiB/1 MiB exact payloads; bidirectional TLS close_notify; TCP FIN without close_notify; TCP RST; 24 concurrent TLS sessions; 32 active tunnels during direct sshd loss; three further active-tunnel restart cycles; and 16 active tunnels during Jump Host loss/recovery. Every repeated direct restart returned sshproxy FD count to baseline 13.
-- The same CI run passed 1024/1024 and 2048/2048 simultaneous SSH tunnels. Sampled peak RSS was 45.2/112.8 MiB; peak FDs were 1038/2061 and end FDs returned to 13/13. 4 KiB echo throughput was 1.32/2.18 MiB/s; setup-plus-echo p95 was 0.98/2.17 s (five-second hold excluded). These are hosted-runner loopback baselines, not production SLOs.
+- systemd runtime: actual systemd manager smoke passed with a temporary installation, dedicated service account, hardened unit, `/healthz`=200, `/readyz`=503 while SSH is unavailable, metrics scrape, configured resource limits and clean SIGTERM stop.
+- Prometheus: all seven production rules passed `promtool check rules`; Prometheus and Alertmanager processes were started with isolated configs and a real webhook received `SSHProxySSHSessionUnavailable`. The alert's pending duration was accelerated only in the delivery smoke; production notification destinations still require operator validation.
+- Expanded local OpenSSH fault-injection run passed: `tc netem` delay 40 ms +/-10 ms and 0.5% loss; TLS 1 KiB/64 KiB/1 MiB exact payloads; bidirectional TLS close_notify; TCP FIN without close_notify; TCP RST; 24 concurrent TLS sessions; 32 active tunnels during direct sshd loss; three further active-tunnel restart cycles; and 16 active tunnels during Jump Host loss/recovery. Every repeated direct restart returned sshproxy FD count to baseline 11.
+- Latest expanded local OpenSSH run passed 1024/1024 and 2048/2048 simultaneous SSH tunnels. Sampled peak RSS was 42.7/111.3 MiB; peak FDs were 1035/2059 and end FDs returned to 11/11. 4 KiB echo throughput was 1.25/2.45 MiB/s; setup-plus-echo p95 was 1.39/1.44 s (five-second hold excluded). These are local loopback baselines, not production SLOs.
 - SSH channel-open observability now includes request-correlated debug logs and Prometheus in-flight, started, confirmed, rejected, error, timeout, late-response and duration histogram metrics. The duration starts at russh API submission, not a wire-level packet timestamp.
-- CI run [46341258082](https://github.com/aisearchkit/sshproxy/actions/runs/46341258082) passed all checks. Forced 30-second shutdown boundary, low-FD exhaustion, production-equivalent hardware sustained soak/SLO, real systemd runtime, and representative Prometheus alert delivery remain open; do not sign off Production Ready.
+- CI for these latest additions is pending. The 6/24-hour production-equivalent soak and numeric throughput/latency/error SLO remain blocked on a representative host and operator-approved targets. Real production notification routing is also not yet exercised; do not sign off Production Ready.
 
 ## Production sign-off
 

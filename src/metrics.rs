@@ -606,6 +606,8 @@ pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>, mut shutdown: w
       }
     }
   }
+  // Stop accepting immediately; existing connection tasks are drained below.
+  drop(listener);
   while let Some(result) = tasks.join_next().await {
     if let Err(error) = result {
       log::error!("metrics connection task failed during shutdown: {error}");

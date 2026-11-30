@@ -431,9 +431,13 @@ async fn main_with_result() -> Result<(), ExitCode> {
         }
       }).await;
       if drained.is_err() {
-        log::warn!("Graceful shutdown deadline exceeded; aborting remaining connections");
-        servers.abort_all();
-        while servers.join_next().await.is_some() {}
+        log::warn!("Graceful shutdown deadline exceeded; aborting remaining connections and exiting process");
+        // Some detached russh/Tokio tasks may not finish cooperatively when their
+        // transport is wedged. Waiting for cancellation or runtime destruction
+        // here would turn the 30-second deadline into an unbounded best-effort
+        // timeout. The log call above is synchronous; exit now and let the OS
+        // reclaim every remaining descriptor and task at this hard boundary.
+        std::process::exit(0);
       }
       Err(ExitCode::from(code))
     }

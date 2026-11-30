@@ -205,6 +205,31 @@ wait_log "$log" 'Established SSH session #1' 'direct SSH session'
 probe_socks
 echo "PASS: direct OpenSSH public-key authentication, host-key pin and SOCKS5 tunnel"
 
+# Constrain only this proxy process to 64 descriptors. Keep idle clients open until
+# accept(2) reaches EMFILE, then close them and prove the accept loop recovers.
+normal_socks_port="$socks_port"
+normal_proxy_pid="$proxy_pid"
+socks_port="$(free_port)"
+low_fd_config="$work/low-fd.yml"; low_fd_log="$work/low-fd.log"
+write_config "$low_fd_config" "$client_key" "$work/host_key_1.pub" "$ssh_port_1" no
+(ulimit -n 64; exec env RUST_LOG=debug "$binary" -c "$low_fd_config" --no-ui --log-format systemd) >"$low_fd_log" 2>&1 &
+proxy_pid=$!
+wait_log "$low_fd_log" 'Established SSH session #1' 'low-FD SSH session'
+low_fd_limit="$(awk '/Max open files/ {print $4}' "/proc/${proxy_pid}/limits")"
+[[ "$low_fd_limit" == 64 ]] || { echo "expected soft RLIMIT_NOFILE=64, got ${low_fd_limit}" >&2; exit 1; }
+python3 "$repo_root/scripts/test-low-fd-recovery.py" --proxy-port "$socks_port" --target-port "$echo_port"
+emfile_count="$(grep -Eic 'Too many open files|os error 24' "$low_fd_log" || true)"
+if (( emfile_count < 1 || emfile_count > 20 )); then
+  cat "$low_fd_log" >&2
+  echo "expected 1..20 backoff-limited EMFILE accept errors, observed ${emfile_count}" >&2
+  exit 1
+fi
+kill -TERM "$proxy_pid"
+wait "$proxy_pid" 2>/dev/null || true
+proxy_pid="$normal_proxy_pid"
+socks_port="$normal_socks_port"
+echo "PASS: RLIMIT_NOFILE=64 caused controlled EMFILE and recovered after descriptors were released"
+
 # Real TLS application data over SOCKS5 -> SSH -> TCP. This distinguishes a
 # correct TLS close_notify from an abrupt TCP FIN/RST and verifies byte-for-byte
 # delivery at 1 KiB, 64 KiB, 1 MiB and across concurrent channels.

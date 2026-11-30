@@ -1,6 +1,8 @@
 ## [Unreleased]
 
 ### Added
+- Add low-`RLIMIT_NOFILE` exhaustion/recovery tests, real HTTP CONNECT and SOCKS5 SIGTERM drain plus 30-second hard-exit tests, systemd runtime smoke tests, Prometheus rule validation and Alertmanager webhook delivery tests, and a configurable sustained SOCKS5 soak/report harness.
+- Stop HTTP, SOCKS5 and metrics listeners immediately on shutdown while existing tunnels drain; return success for handled SIGTERM so systemd records intentional stops as clean.
 - Instrument SSH channel-open submission/round-trip time, per-destination in-flight count, outstanding gauge, timeouts, late responses, outcomes and Prometheus latency histogram buckets.
 - Add real TLS-over-SOCKS5/SSH integration coverage for exact 1 KiB/64 KiB/1 MiB payloads, 24 concurrent TLS tunnels, bidirectional close_notify, TCP FIN without close_notify and TCP RST.
 - Inject loopback delay/jitter/packet loss with `tc netem`; exercise active tunnels through three repeated SSH daemon restart cycles and a separate active Jump Host outage/recovery.

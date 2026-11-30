@@ -115,5 +115,5 @@ CONFIG
   echo "SIG${signal}: listener stopped, active client drained, exit ${status}"
 }
 
-run_case TERM 143
+run_case TERM 0
 run_case INT 130
