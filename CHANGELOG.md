@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Added
+- Production readiness acceptance matrix covering security, fault recovery, capacity, real OpenSSH integration, operations, and release verification.
+- Dependency audit now rejects all known vulnerabilities and unreviewed RustSec warnings while checking the wasm32-only `chrono` exception against every native release target. Added overflow/boundary tests for the aggregate tunnel-buffer memory guard and Dependabot update checks.
+
 # Changelog
 
 ## Unreleased

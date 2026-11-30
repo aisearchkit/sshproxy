@@ -52,6 +52,7 @@ RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui
 - [Changelog](CHANGELOG.md)
 - [Configuration reference](CONFIGURATION.md) — timeouts, keepalive, reconnect backoff, jump hosts, SSH algorithms, channel window and metrics.
 - [Development guide](DEVELOPMENT.md) — architecture, validation, protocol regression requirements, and issue/PR workflow.
+- [Production readiness](PRODUCTION_READINESS.md) — security, recovery, capacity, operations, and release acceptance criteria.
 - [Agent instructions](AGENTS.md) — repository invariants and contributor rules.
 - [Build and release](#build)
 

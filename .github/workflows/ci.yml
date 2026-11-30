@@ -34,9 +34,7 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
 
       - name: Dependency security audit
-        # chrono remains in Cargo.lock only as russh-util's wasm32-specific dependency;
-        # sshproxy releases target native Linux, macOS and Windows platforms.
-        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+        run: scripts/check-dependency-audit.sh
 
       - name: build (debug)
         run: cargo build --locked

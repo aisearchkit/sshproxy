@@ -90,6 +90,17 @@ async fn main() -> ExitCode {
     .unwrap_or_else(|e| e)
 }
 
+const MAX_TUNNEL_BUFFER_BUDGET: usize = 512 * 1024 * 1024;
+
+/// Checks the worst-case pair of per-direction copy buffers for every accepted client.
+/// Overflow is rejected rather than wrapping into an apparently safe budget.
+fn buffer_budget_within_limit(max_connections: usize, buffer_size: usize) -> bool {
+  max_connections
+    .checked_mul(buffer_size)
+    .and_then(|bytes| bytes.checked_mul(2))
+    .is_some_and(|bytes| bytes <= MAX_TUNNEL_BUFFER_BUDGET)
+}
+
 async fn main_with_result() -> Result<(), ExitCode> {
   let args = Args::parse();
   let config = task::block_in_place(|| config::Config::read_from_file(args.config_path.as_path())).map_err(|e| {
@@ -103,8 +114,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
   let request_timeout = config.proxy.request_timeout.unwrap_or(Duration::from_secs(10));
   let buffer_size = config.proxy.buffer_size.unwrap_or(32 * 1024);
   let max_connections = config.proxy.max_connections.unwrap_or(1024);
-  let buffer_budget = max_connections.checked_mul(buffer_size).and_then(|n| n.checked_mul(2));
-  if buffer_budget.is_none_or(|bytes| bytes > 512 * 1024 * 1024) {
+  if !buffer_budget_within_limit(max_connections, buffer_size) {
     eprintln!("proxy.max_connections × proxy.buffer_size × 2 exceeds the 512 MiB buffer budget");
     return Err(ExitCode::from(3));
   }
@@ -438,5 +448,26 @@ async fn main_with_result() -> Result<(), ExitCode> {
       while servers.join_next().await.is_some() {}
       Err(ExitCode::from(5))
     }
+  }
+}
+
+#[cfg(test)]
+mod production_safety_tests {
+  use super::*;
+
+  #[test]
+  fn default_connection_and_buffer_limits_fit_the_memory_budget() {
+    assert!(buffer_budget_within_limit(1024, 32 * 1024));
+  }
+
+  #[test]
+  fn accepts_exactly_the_configured_memory_budget() {
+    assert!(buffer_budget_within_limit(1024, 256 * 1024));
+  }
+
+  #[test]
+  fn rejects_memory_budget_overflow_and_excessive_capacity() {
+    assert!(!buffer_budget_within_limit(1024, 256 * 1024 + 1));
+    assert!(!buffer_budget_within_limit(usize::MAX, usize::MAX));
   }
 }

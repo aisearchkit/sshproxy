@@ -25,7 +25,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 cargo test --release --all-targets --all-features --locked
-cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+scripts/check-dependency-audit.sh
 git diff --check
 ```
 
@@ -35,7 +35,7 @@ For a release-sensitive change, also run:
 cargo build --release --locked
 ```
 
-The audit exception is narrowly documented in `.github/workflows/ci.yml`; do not broaden or remove it without checking the advisory and dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed.
+The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. See [production readiness](PRODUCTION_READINESS.md) for the acceptance matrix.
 
 ## Architecture map
 

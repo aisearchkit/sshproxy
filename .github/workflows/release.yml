@@ -86,7 +86,7 @@ jobs:
         run: |
           cargo test --all-targets --all-features --locked
           cargo install cargo-audit --locked
-          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+          scripts/check-dependency-audit.sh
 
       - name: Build (cross)
         if: matrix.use_cross
