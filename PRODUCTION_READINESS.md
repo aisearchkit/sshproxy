@@ -12,7 +12,7 @@ alone are not evidence that a runtime property has been validated.
 - **Blocked** — validation needs an external environment, credentials, or operator action.
 - **Open** — not yet implemented or tested.
 
-Last reviewed: 2026-11-30. Reviewed revision: `8613a15ef5ef14572aca2cb5abd4d37532caed91`.
+Last reviewed: 2026-11-30. Reviewed revision: `f52295a6f0813dc2ae019d294eba9965c42c673c`.
 
 ## P0 — Security
 
@@ -32,7 +32,7 @@ Last reviewed: 2026-11-30. Reviewed revision: `8613a15ef5ef14572aca2cb5abd4d3753
 | Destination failure isolation | Verified | HTTP/SOCKS5 status mapping tests; destination refusal/timeout must not invalidate a healthy SSH session. |
 | SSH session generation handoff and cancellation safety | Verified | Regression tests cover lost-wakeup and stale-generation/probe cancellation races. |
 | Client disconnect, duplex transfer and half-close | Verified | HTTP CONNECT and SOCKS5 loopback E2E tests; full-duplex payload and EOF assertions under bounded backpressure. |
-| SSH transport loss during active tunnels | Partial | Unit-level session invalidation coverage exists. The new OpenSSH CI harness verifies reconnect after a daemon restart with no active tunnel; deterministic transport loss with multiple active tunnels remains open. |
+| SSH transport loss during active tunnels | Verified (local; CI pending) | The real OpenSSH harness holds 32 active SOCKS5 tunnels, kills the sshd processes, verifies every tunnel observes EOF/reset, restarts sshd, and verifies a replacement session carries a new tunnel. The expanded CI run is pending. |
 | SIGINT/SIGTERM and graceful drain | Partial | CI process smoke test launches the real binary, holds an accepted HTTP client open across SIGINT/SIGTERM, closes it, and verifies drain plus exit codes 130/143. Forced 30-second deadline behavior and active tunnel drain still need dedicated coverage. |
 | Reconnect storm / repeated server restart | Partial | The new OpenSSH CI harness stops and restarts a daemon once and verifies a replacement session plus a successful tunnel. Repeated restart storms and task/FD leak measurements remain open. |
 
@@ -40,24 +40,23 @@ Last reviewed: 2026-11-30. Reviewed revision: `8613a15ef5ef14572aca2cb5abd4d3753
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
-| Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. The 1024+ load profile remains open below. |
+| Shared connection limit | Verified | HTTP and SOCKS5 share one semaphore; default is 1024 and config is bounded to 65536. A cross-listener loopback test fills a four-slot pool, proves excess sockets queue, confirms a disconnected client releases a permit for a queued connection, and verifies all permits return after cleanup. Real SSH load validates 1024/2048 concurrently. |
+| Outstanding SSH channel-open bound | Verified | Global in-flight open cap raised from 1024 to 4096 after the 2048-channel test exposed capacity rejections; 2048/2048 simultaneous real SSH tunnels then passed. The cap remains finite to protect against a non-responsive sshd.
 | Overflow-safe startup buffer budget guard | Verified | Startup rejects multiplication overflow and any `max_connections × buffer_size × 2` budget above 512 MiB; unit tests cover default, exact boundary and overflow. |
-| Measured runtime memory at load | Open | Measure actual RSS under 1024 and 2048 active tunnels; include runtime overhead, SSH channel buffers and task stacks. |
-| High-concurrency throughput | Partial | Added `scripts/stress-socks5.py` to exercise concurrent SOCKS5 CONNECT/echo tunnels and report latency, throughput, RSS, CPU and FD counts. Execute 1024/2048 connection profiles against a dedicated OpenSSH/echo environment and record results. |
+| Measured runtime memory at load | Verified (loopback baseline) | During five-second real OpenSSH holds, sampled sshproxy peak RSS was 43.4 MiB at 1024 tunnels and 111.0 MiB at 2048. Repeat on production-equivalent hardware and account for OS/SSH server memory before setting host budgets. |
+| High-concurrency throughput | Verified (functional loopback baseline; CI pending) | Real OpenSSH tests held 1024/1024 and 2048/2048 established tunnels for five seconds with zero failures and exact echo verification. At 4 KiB payloads, measured throughput was 1.26/2.23 MiB/s and setup-plus-echo p95 latency was 1.34/2.06 s (the five-second hold is excluded). These are runner/loopback baselines, not production SLOs. |
 | File descriptor exhaustion and recovery | Open | Run with a deliberately low `ulimit -n`, verify controlled accept failures and recovery without a busy loop or process crash. |
 
 ### Capacity test profile
 
 Run against a dedicated OpenSSH test server and a deterministic echo/upstream service; do not
-run an uncontrolled load against production systems. The current development box has no
-`sshd`, Docker or Podman runtime, so only the harness itself has been exercised against a
-local mock SOCKS5 echo server; the real SSH load profile remains unverified.
+run an uncontrolled load against production systems. The CI integration harness provisions disposable local OpenSSH daemons and an asynchronous loopback echo server. The current local results are functional loopback baselines only; they do not represent production network latency, hardware throughput, or a sustained soak test.
 
-1. Baseline: 1, 32, 256, 1024 concurrent tunnels; repeat at 2048 if host limits allow.
-2. Workload: bidirectional streams, 1 MiB and 64 MiB transfers, plus short-lived CONNECTs.
+1. Functional baseline: 1024 and 2048 concurrent established tunnels, five-second hold, 4 KiB exact echo payloads; run `scripts/test-openssh-integration.sh`.
+2. Production characterization: add 1 MiB and 64 MiB bidirectional transfers, long-lived streams, and a sustained soak on production-equivalent hosts.
 3. Faults: drop SSH transport at peak load, restart sshd, interrupt 10% of clients, then restore.
 4. Capture: offered/accepted/failed connections, throughput, p50/p95/p99 setup latency, CPU,
-   peak RSS, `/proc/<pid>/fd` count, reconnect count and time-to-recovery.
+   sampled peak RSS/FDs, reconnect count and time-to-recovery.
 5. Initial acceptance targets (adjust only with recorded hardware/SLO rationale): no panic or
    unbounded growth; no leaked active-connection gauges/FDs after clients close; all accepted
    streams either complete or fail within configured timeouts; after SSH recovery new tunnels
@@ -67,10 +66,10 @@ local mock SOCKS5 echo server; the real SSH load profile remains unverified.
 
 | Scenario | Status | Acceptance evidence / next action |
 |---|---|---|
-| Normal public-key authentication and pinned host key | Verified | `scripts/test-openssh-integration.sh` passed against disposable local OpenSSH daemons with generated keys; the real SSH session carried an end-to-end SOCKS5 echo tunnel. CI now repeats this test. |
-| Jump host / ProxyJump equivalent | Verified | Two independent local sshd instances passed end-to-end forwarding through the jump host, with separate target and jump host-key pins. CI now repeats this test. |
-| Authentication failure | Verified | An unauthorized generated client key was rejected; no session was established and private-key material was absent from sshproxy logs. CI now repeats this test. |
-| Host-key mismatch (target and jump) | Verified | Live target and jump-host host-key mismatches were independently rejected by the OpenSSH integration harness. CI now repeats both cases. |
+| Normal public-key authentication and pinned host key | Verified (local; CI pending) | `scripts/test-openssh-integration.sh` passed against disposable local OpenSSH daemons with generated keys; the real SSH session carried an end-to-end SOCKS5 echo tunnel. |
+| Jump host / ProxyJump equivalent | Verified (local; CI pending) | Two independent local sshd instances passed end-to-end forwarding through the jump host, with separate target and jump host-key pins. |
+| Authentication failure | Verified (local; CI pending) | An unauthorized generated client key was rejected; no session was established and private-key material was absent from sshproxy logs. |
+| Host-key mismatch (target and jump) | Verified (local; CI pending) | Live target and jump-host host-key mismatches were independently rejected by the OpenSSH integration harness. |
 | Network delay, packet loss and abrupt reset | Blocked | Use `tc netem` or an isolated network namespace; verify keepalive and backoff recovery. |
 
 ## P1 — Operations and observability
@@ -115,11 +114,13 @@ is upgraded.
 - Clippy with `-D warnings`, rustfmt check, dependency audit script, and release build: passed.
 - Process-level SIGINT/SIGTERM smoke: active HTTP client drained; exit codes 130 and 143 verified.
 - Real OpenSSH integration: direct public-key authentication and SOCKS5 echo, one sshd restart/reconnect, two-hop jump-host forwarding, target and jump-host host-key mismatch rejection, and unauthorized client-key rejection all passed.
-- Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. This does not substitute for a 1024/2048 load run.
+- Active-tunnel transport fault injection: 32 established tunnels all observed EOF/reset after sshd was killed; the replacement session reconnected and accepted a new tunnel.
+- Real SSH concurrency: 1024/1024 and 2048/2048 simultaneous SOCKS5 tunnels held for five seconds; exact echo checks passed. Peak FDs: 1035/2061 (13/13 after drain); sampled peak RSS: 42.5/110.3 MiB; 4 KiB echo throughput: 1.26/2.23 MiB/s; setup-plus-echo p95: 1.34/2.06 s.
+- Cross-protocol shared semaphore: verified at a four-connection test cap, including queued acceptance and permit recovery. Real OpenSSH 1024/2048 tests separately validate high-concurrency channel behavior.
 - SOCKS5 load harness self-test: 32/32 connections and exact echo payloads passed against a local mock SOCKS5 server; not an SSH proxy performance result.
 - systemd unit syntax: `systemd-analyze verify` passed with `ExecStart` pointed at the locally built binary. The actual `/usr/local/bin/sshproxy` installation and runtime under systemd were not exercised.
 - Prometheus rule parsing and alert delivery: not verified; `promtool` is unavailable in this environment.
-- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. CI now repeats these scenarios. Network delay/loss/reset, repeated restart storms, and active-tunnel transport loss remain open.
+- Real OpenSSH integration harness passed locally for direct authentication/tunneling, one daemon restart/reconnect, two-hop jump forwarding, target and jump-host key mismatch rejection, and unauthorized client-key rejection. The expanded CI run is pending. Network delay/loss/reset, repeated restart storms, and active-tunnel loss during a jump-host failure remain open.
 
 ## Production sign-off
 
