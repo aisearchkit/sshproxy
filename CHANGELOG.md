@@ -22,6 +22,9 @@ All notable changes to this project are documented in this file.
 
 ## [0.0.4] — persistent diagnostic logging (2026-12-01)
 
+### Reliability
+- Update process-memory metrics for the `sysinfo 0.40` fallible system initialization API, restoring CI and keeping metrics collection best-effort when initialization fails.
+
 ### Diagnostics
 - Add `--log-file <FILE>` to persist the existing formatted logs while retaining stderr/UI output and `RUST_LOG` filtering.
 - Rotate log files daily in UTC and append to the current day's file across process restarts.

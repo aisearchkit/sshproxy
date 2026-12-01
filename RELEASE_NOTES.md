@@ -9,6 +9,7 @@ This release adds optional persistent logs for diagnosing long-running proxy and
 - Send file writes through a bounded background worker to avoid blocking proxy tasks on disk I/O; report any dropped-line count if the queue saturates.
 - Drain pending log writes during graceful shutdown.
 - Accept `--noui` as an alias for `--no-ui`.
+- Update process-memory metrics for `sysinfo 0.40`; metrics collection remains best-effort if system initialization fails.
 
 ### Usage
 
