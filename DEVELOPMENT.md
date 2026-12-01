@@ -24,6 +24,7 @@ Run all of the following from the repository root:
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
+cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring
 cargo test --release --all-targets --all-features --locked
 scripts/check-dependency-audit.sh
 cargo build --locked

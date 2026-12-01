@@ -71,7 +71,11 @@ where
 
                 Poll::Ready(Ok(()))
             }
-            (ChannelMsg::Eof, _) => {
+            (ChannelMsg::Eof | ChannelMsg::Close, _) => {
+                // Both SSH CHANNEL_EOF and CHANNEL_CLOSE terminate the peer's
+                // write side. CHANNEL_CLOSE is not guaranteed to be preceded by
+                // CHANNEL_EOF; treating it as an unrelated message would leave
+                // readers pending (and repeatedly self-waking) forever.
                 self.channel.borrow_mut().receiver.close();
 
                 Poll::Ready(Ok(()))
@@ -81,5 +85,57 @@ where
                 Poll::Pending
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn channel_close_is_reported_as_eof() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut reader = ChannelRx::new(ChannelReadHalf { receiver }, None);
+        sender.send(ChannelMsg::Close).await.expect("queue close message");
+
+        let mut byte = [0_u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_millis(100), reader.read(&mut byte))
+            .await
+            .expect("CHANNEL_CLOSE must not leave the reader pending");
+        assert_eq!(read.expect("reading a closed channel must succeed"), 0);
+    }
+
+    #[tokio::test]
+    async fn channel_close_preserves_data_queued_before_close() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let mut reader = ChannelRx::new(ChannelReadHalf { receiver }, None);
+        sender
+            .send(ChannelMsg::Data {
+                data: bytes::Bytes::from_static(b"before-close"),
+            })
+            .await
+            .expect("queue channel data");
+        sender.send(ChannelMsg::Close).await.expect("queue close message");
+
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_millis(100), reader.read_to_end(&mut received))
+            .await
+            .expect("reader must drain queued data and then observe close")
+            .expect("reading through close must succeed");
+        assert_eq!(received, b"before-close");
+    }
+
+    #[tokio::test]
+    async fn channel_eof_is_reported_as_eof() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut reader = ChannelRx::new(ChannelReadHalf { receiver }, None);
+        sender.send(ChannelMsg::Eof).await.expect("queue EOF message");
+
+        let mut byte = [0_u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_millis(100), reader.read(&mut byte))
+            .await
+            .expect("CHANNEL_EOF must not leave the reader pending");
+        assert_eq!(read.expect("reading EOF must succeed"), 0);
     }
 }
