@@ -354,7 +354,7 @@ impl ConnectReporter {
         .unwrap()
         .on_failure(dst, Instant::now(), self.interval);
       let msg = format!(
-        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream closed its write side first after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
+        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream half-closed first after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
         human_duration(after),
         stats.client_to_upstream,
         stats.upstream_to_client
@@ -390,13 +390,13 @@ impl ConnectReporter {
       if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
         log::info!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed with upstream-first EOF after {}; client->upstream {} bytes, upstream->client {} bytes",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream half-closed first after {}; client->upstream {} bytes, upstream->client {} bytes",
           human_duration(after), stats.client_to_upstream, stats.upstream_to_client
         );
       } else {
         log::debug!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; first EOF: {:?}",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; half-close order: {} first",
           human_duration(after), stats.client_to_upstream, stats.upstream_to_client, stats.first_eof
         );
       }
@@ -433,7 +433,7 @@ impl ConnectReporter {
       }
     };
     let mut msg = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF: {:?}; copy stage: {} {}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF observed from: {:?}; copy stage: {} {}; I/O: {error}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,
