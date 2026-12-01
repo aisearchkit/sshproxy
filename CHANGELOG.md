@@ -20,13 +20,17 @@ All notable changes to this project are documented in this file.
 ### Tests
 - Add real-OpenSSH channel-open scheduling regression coverage while one or multiple channels carry sustained bidirectional traffic, including a non-reading destination that forces TCP backpressure. Report P50/P95/P99/max open latency and compare against an idle baseline.
 
-## [0.0.5] — SSH channel close correctness (2026-12-01)
+## [0.0.5] — SSH channel close correctness and tunnel diagnostics (2026-12-01)
 
 ### Reliability
 - Treat an SSH `CHANNEL_CLOSE` received without a preceding `CHANNEL_EOF` as terminal read-side EOF; prevent channel readers from remaining pending and self-waking after the peer has closed the channel.
 
+### Diagnostics
+- Record the direction and exact I/O operation (read, write, flush, or shutdown) when an established tunnel fails, so client-side and upstream-side copy failures can be distinguished without changing forwarding behavior.
+
 ### Tests
 - Add a focused russh `ChannelRx` regression test for standalone `CHANNEL_CLOSE`, retaining explicit `CHANNEL_EOF` coverage.
+- Verify directional read/write/flush/shutdown error attribution while preserving partial byte counts, half-close behavior, and full-duplex backpressure.
 
 ## [0.0.4] — persistent diagnostic logging (2026-12-01)
 
