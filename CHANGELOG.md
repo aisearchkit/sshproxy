@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.6] — clearer tunnel half-close diagnostics (2026-12-01)
+
+### Diagnostics
+- Clarify successful tunnel completion logs by reporting the first half-close direction instead of the potentially alarming phrase `first EOF`; retain explicit EOF context on I/O-error records.
+
 ## [Unreleased]
 
 ### Diagnostics

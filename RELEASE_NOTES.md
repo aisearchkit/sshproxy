@@ -1,21 +1,13 @@
-# sshproxy 0.0.5 — SSH channel close correctness
+# sshproxy 0.0.6 — clearer tunnel half-close diagnostics
 
-This release fixes a remote SSH channel-close edge case that could leave an established proxy tunnel waiting indefinitely.
+This release makes successful tunnel shutdown logs easier to interpret without changing tunnel behavior.
 
-### Reliability
+### Diagnostics
 
-- Treat SSH `CHANNEL_CLOSE` as terminal read-side EOF even when the peer does not send `CHANNEL_EOF` first.
-- Prevent the channel reader from remaining pending and repeatedly self-waking after the peer has closed the channel.
-- Preserve existing full-duplex copying, half-close propagation, SSH flow control, and Session scheduling.
-- Include the copy direction and failing I/O operation in established-tunnel error logs to distinguish client-to-upstream from upstream-to-client read/write/flush/shutdown failures.
+- Report which direction half-closed first on successful tunnel completion, rather than presenting the normal EOF observation as a potentially alarming `first EOF`.
+- Use `upstream half-closed first` for the upstream-first completion case.
+- Retain the first-EOF direction in I/O-error records, explicitly phrased as `first EOF observed from`, so failure diagnostics keep their context.
 
-### Regression coverage
+This is a logging-only change. It does not alter TCP half-close propagation, full-duplex copying, SSH channel handling, flow control, Session scheduling, or reconnect behavior. It does not claim Production Ready; see [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.6/PRODUCTION_READINESS.md).
 
-- Add a focused vendored-russh regression test for standalone `CHANNEL_CLOSE`.
-- Retain explicit `CHANNEL_EOF` behavior coverage.
-- Add directional read/write failure tests, including partial byte-count preservation.
-- Run the existing HTTP CONNECT, SOCKS5, TLS, OpenSSH, load/backpressure, and shutdown regression suites.
-
-This is a targeted protocol correctness fix. It does not change SSH queue priority, queue capacity, window accounting, packet scheduling, or reconnect policy. It does not claim Production Ready; see [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.5/PRODUCTION_READINESS.md).
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.4...v0.0.5
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.5...v0.0.6
