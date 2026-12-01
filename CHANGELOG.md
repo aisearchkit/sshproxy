@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Reliability
+- Balance channel-open in-flight metrics on detached-task panic/cancellation with an RAII guard; classify task termination separately from SSH session loss and avoid waiting for a replacement generation when no session failure was established.
+
+### Tests
+- Cover channel-open metric guard normal completion and abnormal-drop accounting.
+
 ### Diagnostics
 - Add request-correlated russh 0.65.4 Session diagnostics for channel-open sender-capacity wait, ordinary-queue residence time, pending-data gate state, queued channel count/bytes, ordinary/priority/inbound-channel queue depths, peer-window exhaustion, and bounded channel-data queue waits. The patch preserves the existing scheduling and flow-control behavior.
 

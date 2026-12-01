@@ -275,7 +275,7 @@ impl Metrics {
     *self.ssh_poisoned_destinations.lock().unwrap() = Some(Box::new(source));
   }
 
-  fn render(&self) -> String {
+  pub(crate) fn render(&self) -> String {
     let ssh_up = self.ssh_session_up.load(ORD);
     let ssh_session_uptime_secs = if ssh_up {
       self

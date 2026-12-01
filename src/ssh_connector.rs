@@ -1377,6 +1377,10 @@ impl Connector {
           ));
         }
         Err(OpenError::Rejected(reason)) => return Err(ConnectError::Rejected { reason }),
+        Err(OpenError::TaskFailed(detail)) => {
+          log::error!("trace={trace_id} SSH channel-open #{open_id} background task failed for {dst}: {detail}");
+          return Err(ConnectError::SessionLost { detail });
+        }
         Err(OpenError::Timeout) => {
           self.metrics.record_ssh_channel_open_timed_out();
           self.pending_opens.mark_timed_out(dst);
@@ -1424,8 +1428,48 @@ enum OpenError {
   Rejected(String),
   /// No answer before the deadline. The session may be perfectly healthy.
   Timeout,
+  /// The detached task ended without delivering its result. This is not proof that
+  /// the SSH session itself died, so do not wait for a replacement generation.
+  TaskFailed(String),
   /// Our own session went away under the request (retryable on a new session).
   SessionGone(String),
+}
+
+/// Keeps the channel-open in-flight metric balanced even if the detached task
+/// unwinds or is cancelled before russh returns a response.
+struct ChannelOpenMetricGuard {
+  metrics: Arc<crate::metrics::Metrics>,
+  started_at: Instant,
+  finished: bool,
+}
+
+impl ChannelOpenMetricGuard {
+  fn new(metrics: Arc<crate::metrics::Metrics>) -> Self {
+    metrics.record_ssh_channel_open_started();
+    Self {
+      metrics,
+      started_at: Instant::now(),
+      finished: false,
+    }
+  }
+
+  fn finish(&mut self, elapsed: Duration, outcome: ChannelOpenOutcome) {
+    if self.finished {
+      return;
+    }
+    self.metrics.record_ssh_channel_open_finished(elapsed, outcome);
+    self.finished = true;
+  }
+}
+
+impl Drop for ChannelOpenMetricGuard {
+  fn drop(&mut self) {
+    if !self.finished {
+      self
+        .metrics
+        .record_ssh_channel_open_finished(self.started_at.elapsed(), ChannelOpenOutcome::Error);
+    }
+  }
 }
 
 struct OpenContext {
@@ -1458,7 +1502,7 @@ async fn open_channel(
   tokio::spawn(async move {
     let slot = slot; // released only once the server has answered (or the session died)
     let submitted_at = Instant::now();
-    context.metrics.record_ssh_channel_open_started();
+    let mut metric_guard = ChannelOpenMetricGuard::new(context.metrics.clone());
     log::debug!(
       "trace={} SSH channel-open #{} submitted for {dst} on session #{}; admission_to_submit={} connector_elapsed={} request_elapsed={}; same-destination in-flight={}",
       context.trace_id,
@@ -1485,7 +1529,7 @@ async fn open_channel(
       Err(russh::Error::ChannelOpenFailure(_)) => ("rejected", ChannelOpenOutcome::Rejected),
       Err(_) => ("transport-error", ChannelOpenOutcome::Error),
     };
-    context.metrics.record_ssh_channel_open_finished(open_elapsed, outcome);
+    metric_guard.finish(open_elapsed, outcome);
     let log_slow_open = open_elapsed >= Duration::from_millis(500) || !matches!(outcome, ChannelOpenOutcome::Confirmed);
     if log_slow_open {
       log::info!(
@@ -1536,7 +1580,9 @@ async fn open_channel(
 
   match timeout_at(deadline, rx).await {
     Err(_) => Err(OpenError::Timeout),
-    Ok(Err(_)) => Err(OpenError::SessionGone("channel-open task panicked".to_owned())),
+    Ok(Err(_)) => Err(OpenError::TaskFailed(
+      "background channel-open task ended without a result (panic or cancellation)".to_owned(),
+    )),
     Ok(Ok(result)) => result.map_err(classify_channel_open_error),
   }
 }
@@ -1849,6 +1895,52 @@ mod open_error_tests {
     ] {
       assert!(!describe_open_failure(&failure).is_empty());
     }
+  }
+}
+
+#[cfg(test)]
+mod channel_open_metric_guard_tests {
+  use super::*;
+
+  #[test]
+  fn dropping_unfinished_guard_balances_in_flight_as_error() {
+    let metrics = crate::metrics::Metrics::new();
+    {
+      let _guard = ChannelOpenMetricGuard::new(metrics.clone());
+    }
+    let rendered = metrics.render();
+    assert!(rendered.contains("sshproxy_ssh_channel_open_in_flight 0"), "{rendered}");
+    assert!(
+      rendered.contains("sshproxy_ssh_channel_open_errors_total 1"),
+      "{rendered}"
+    );
+    assert!(
+      rendered.contains("sshproxy_ssh_channel_open_duration_seconds_count 1"),
+      "{rendered}"
+    );
+  }
+
+  #[test]
+  fn completing_guard_records_once_and_drop_does_not_double_count() {
+    let metrics = crate::metrics::Metrics::new();
+    {
+      let mut guard = ChannelOpenMetricGuard::new(metrics.clone());
+      guard.finish(Duration::from_millis(7), ChannelOpenOutcome::Confirmed);
+    }
+    let rendered = metrics.render();
+    assert!(rendered.contains("sshproxy_ssh_channel_open_in_flight 0"), "{rendered}");
+    assert!(
+      rendered.contains("sshproxy_ssh_channel_open_confirmed_total 1"),
+      "{rendered}"
+    );
+    assert!(
+      rendered.contains("sshproxy_ssh_channel_open_errors_total 0"),
+      "{rendered}"
+    );
+    assert!(
+      rendered.contains("sshproxy_ssh_channel_open_duration_seconds_count 1"),
+      "{rendered}"
+    );
   }
 }
 
