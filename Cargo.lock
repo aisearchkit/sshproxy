@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "sshproxy"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "addr",
  "arc-swap",
@@ -2299,6 +2299,7 @@ dependencies = [
  "fast-socks5",
  "futures",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -377,8 +377,17 @@ pub struct ProxyConfig {
   pub socks5: Option<Socks5ProxyConfig>,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
   pub connect_timeout: Option<Duration>,
+  /// Legacy shared timeout; defaults to 10s and remains the fallback for HTTP phase
+  /// deadlines, the HTTP upstream handshake, and SOCKS5 negotiation.
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
   pub request_timeout: Option<Duration>,
+  /// HTTP forward-proxy request-body streaming deadline; falls back to request_timeout.
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub http_request_body_timeout: Option<Duration>,
+  /// HTTP forward-proxy wait for upstream response headers after request body completion;
+  /// falls back to request_timeout.
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub http_response_timeout: Option<Duration>,
   #[serde(default, deserialize_with = "deserialize_proxy_buffer_size")]
   pub buffer_size: Option<usize>,
   /// Maximum simultaneous client connections across HTTP and SOCKS5 listeners.
@@ -389,6 +398,22 @@ pub struct ProxyConfig {
   /// client authentication. Keep false unless a firewall/private network controls access.
   #[serde(default)]
   pub allow_unauthenticated_remote: bool,
+}
+
+#[cfg(test)]
+mod proxy_timeout_tests {
+  use super::*;
+
+  #[test]
+  fn http_body_and_response_timeouts_are_independently_configurable() {
+    let config: ProxyConfig = serde_saphyr::from_reader(
+      "http_request_body_timeout: 60s\nhttp_response_timeout: 10s\nrequest_timeout: 10s\n".as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(config.request_timeout, Some(Duration::from_secs(10)));
+    assert_eq!(config.http_request_body_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(config.http_response_timeout, Some(Duration::from_secs(10)));
+  }
 }
 
 fn deserialize_ssh_backoff_factor<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {

@@ -2,12 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.7] — separate HTTP upload and response deadlines (2026-12-01)
+
+### HTTP proxy
+- Separate request-body forwarding and upstream response-header wait deadlines; preserve `request_timeout` as the backwards-compatible fallback.
+- Track request-body completion through the upstream transport flush without buffering the request body; keep response bodies streamed.
+- Report upload/body-forwarding timeouts separately from upstream response-header timeouts. No automatic retry is performed when a response timeout leaves a non-idempotent request outcome unknown.
+
+### Tests
+- Verify independent timeout configuration and that a delayed upstream response is allowed its own deadline after the request body has been flushed.
+
 ## [0.0.6] — clearer tunnel half-close diagnostics (2026-12-01)
 
 ### Diagnostics
 - Clarify successful tunnel completion logs by reporting the first half-close direction instead of the potentially alarming phrase `first EOF`; retain explicit EOF context on I/O-error records.
 
 ## [Unreleased]
+
+### HTTP proxy
+- Separate HTTP request-body forwarding and upstream response-header wait deadlines; preserve `request_timeout` as the backwards-compatible fallback, and identify which phase timed out.
+- Track request-body completion through the upstream writer flush without buffering the body; keep response bodies streamed as before.
+
+### Tests
+- Verify that a slow upload followed by a delayed upstream response succeeds when each phase is within its own timeout, even when combined elapsed time exceeds the response timeout.
+- Verify independent HTTP request-body and response timeout configuration parsing.
 
 ### Diagnostics
 - Add `--log-file` for persistent, daily-rotated UTC log files while preserving stderr/UI output; file writes use a background worker and retain `RUST_LOG` filtering.

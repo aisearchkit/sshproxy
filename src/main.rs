@@ -228,6 +228,8 @@ async fn main_with_result() -> Result<(), ExitCode> {
   let allow_unauthenticated_remote = config.proxy.allow_unauthenticated_remote;
   let connect_timeout = config.proxy.connect_timeout.unwrap_or(Duration::from_secs(10));
   let request_timeout = config.proxy.request_timeout.unwrap_or(Duration::from_secs(10));
+  let http_request_body_timeout = config.proxy.http_request_body_timeout.unwrap_or(request_timeout);
+  let http_response_timeout = config.proxy.http_response_timeout.unwrap_or(request_timeout);
   let buffer_size = config.proxy.buffer_size.unwrap_or(32 * 1024);
   let max_connections = config.proxy.max_connections.unwrap_or(1024);
   if !buffer_budget_within_limit(max_connections, buffer_size) {
@@ -538,6 +540,8 @@ async fn main_with_result() -> Result<(), ExitCode> {
     let proxy_config = proxy_http::Config {
       connect_timeout,
       request_timeout,
+      request_body_timeout: http_request_body_timeout,
+      response_timeout: http_response_timeout,
       buffer_size,
       connection_limit: connection_limit.clone(),
     };
@@ -705,6 +709,8 @@ mod production_safety_tests {
       crate::proxy_http::Config {
         connect_timeout: Duration::from_secs(1),
         request_timeout: Duration::from_secs(5),
+        request_body_timeout: Duration::from_secs(5),
+        response_timeout: Duration::from_secs(5),
         buffer_size: 1024,
         connection_limit: limit.clone(),
       },

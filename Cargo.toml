@@ -1,6 +1,6 @@
 [package]
 name = "sshproxy"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 description = "An SSH-tunneled HTTP/SOCKS5 forward proxy, like `ssh -D` but with plain HTTP and CONNECT support and better reconnection behaviour."
 
@@ -43,7 +43,8 @@ http = "1.5"
 # Types and traits for working with bytes
 bytes = "1.12"
 
-# Combinators and adapters for HTTP request or response bodies
+# Traits and adapters for HTTP request or response bodies
+http-body = "1"
 http-body-util = "0.1"
 
 # Async runtime

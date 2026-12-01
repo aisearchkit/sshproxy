@@ -31,10 +31,13 @@ proxy:
   socks5:
     listen: 127.0.0.1:3080
   #connect_timeout: 10s
-  #request_timeout: 10s
+  #request_timeout: 10s  # legacy fallback for HTTP phase timeouts/handshake; also used by SOCKS5 negotiation
+  #http_request_body_timeout: 60s  # HTTP upload/body-forwarding deadline; defaults to request_timeout
+  #http_response_timeout: 10s  # wait for upstream response headers after upload; defaults to request_timeout
   #buffer_size: 32K
   #max_connections: 1024  # default 1024; aggregate copy buffers are capped at 512 MiB
   #allow_unauthenticated_remote: true  # all non-loopback proxy/metrics listeners; firewall required
+
 ssh:
   user: <USER>
   # Your private key
@@ -86,6 +89,26 @@ ssh:
   # per-packet framing/MAC overhead on bulk transfers.
   #max_packet_size: 32K
 ```
+
+For plain HTTP forwarding, `http_request_body_timeout` bounds streaming the request body
+from the client through the upstream transport. The timer completes only after Hyper has
+consumed the final body frame and the upstream writer's flush succeeds; the proxy does
+not buffer the whole upload. `http_response_timeout` starts after that point and bounds
+waiting for upstream response headers (not the streamed response body). Both default to
+`request_timeout` when omitted, preserving the previous configuration behavior. For
+example, keep the upload deadline at 10 seconds while allowing up to 30 seconds for the
+upstream application to begin responding:
+
+```yaml
+proxy:
+  request_timeout: 10s
+  http_request_body_timeout: 10s
+  http_response_timeout: 30s
+```
+
+A response-header timeout can occur after the request has already been sent upstream;
+for non-idempotent requests, the outcome may therefore be unknown and the proxy does not
+retry the request automatically.
 
 ## Terminal UI
 
