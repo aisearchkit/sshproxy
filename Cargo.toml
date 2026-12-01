@@ -1,6 +1,6 @@
 [package]
 name = "sshproxy"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "An SSH-tunneled HTTP/SOCKS5 forward proxy, like `ssh -D` but with plain HTTP and CONNECT support and better reconnection behaviour."
 
@@ -82,6 +82,7 @@ terminal_size = "0.4"
 
 # Display width of text (CJK, symbols) when fitting status bar lines to the terminal
 unicode-width = "0.2"
+tracing-appender = "0.2.5"
 
 [target.'cfg(windows)'.dependencies]
 # Turns on ANSI escape sequence handling in the Windows console
