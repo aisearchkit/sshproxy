@@ -1,19 +1,26 @@
-## sshproxy 0.0.3 — Request tracing and connection diagnostics
+## sshproxy 0.0.4 — Persistent diagnostic logging
 
-This release makes individual proxy requests traceable across protocol handling, SSH channel establishment, and tunnel teardown, so slow or failed connections can be diagnosed from correlated logs rather than timestamps alone.
+This release adds optional persistent logs for diagnosing long-running proxy and SSH channel behavior.
 
 ### Highlights
 
-- Assign a process-wide `trace=<id>` to each HTTP forward, HTTP CONNECT, and SOCKS5 request. The same ID follows the request into SSH channel-open work and tunnel completion/error logs.
-- Log slow SSH channel opens (500 ms or longer) at info level, with separate connector-admission, russh round-trip, connector-total, and end-to-end request timings. Fast successful opens remain debug-level to avoid normal log noise.
-- Make late channel-open confirmations/rejections after caller timeout visible and explicitly report orphan-channel cleanup.
-- Record SOCKS5 negotiation and HTTP CONNECT client-upgrade wait durations, alongside tunnel lifetime, bidirectional byte counts, first EOF direction, and I/O errors.
-- Document a trace-based incident investigation workflow and explain which timing boundaries require packet capture on the SSH server to narrow further.
+- Add `--log-file <FILE>` to write the same logs to a daily-rotated UTC file while preserving stderr/UI output and `RUST_LOG` filtering.
+- Append to the current day's file after restart; create the parent directory automatically.
+- Send file writes through a bounded background worker to avoid blocking proxy tasks on disk I/O; report any dropped-line count if the queue saturates.
+- Drain pending log writes during graceful shutdown.
+- Accept `--noui` as an alias for `--no-ui`.
+- Update process-memory metrics for `sysinfo 0.40`; metrics collection remains best-effort if system initialization fails.
+
+### Usage
+
+```bash
+RUST_LOG=debug sshproxy -c ~/sshproxy.yml --noui --log-file ./logs/sshproxy.log
+```
+
+The example produces files such as `logs/sshproxy.2026-12-01.log`.
 
 ### Validation
 
-The merged change passed GitHub CI, including formatting, Clippy, unit tests, dependency audit, graceful-shutdown and systemd checks, Prometheus/Alertmanager smoke tests, and real OpenSSH/TLS/network-fault/low-FD/reconnect/1024-and-2048-tunnel integration tests.
+This release contains no changes to SSH Session scheduling, channel flow control, or tunnel behavior. Automated test and integration results are reported in the release workflow. This release does not claim Production Ready; see [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.4/PRODUCTION_READINESS.md).
 
-These checks improve observability but do not replace a production-equivalent 6–24 hour soak, production throughput/latency SLO acceptance, or verification of the deployment's real alert receiver. This release does not claim Production Ready. See [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.3/PRODUCTION_READINESS.md).
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.2...v0.0.3
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.3...v0.0.4

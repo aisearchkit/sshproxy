@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Diagnostics
+- Add `--log-file` for persistent, daily-rotated UTC log files while preserving stderr/UI output; file writes use a background worker and retain `RUST_LOG` filtering.
+- Accept `--noui` as an alias for `--no-ui`.
+
 ### Reliability
 - Balance channel-open in-flight metrics on detached-task panic/cancellation with an RAII guard; classify task termination separately from SSH session loss and avoid waiting for a replacement generation when no session failure was established.
 
@@ -15,6 +19,22 @@ All notable changes to this project are documented in this file.
 
 ### Tests
 - Add real-OpenSSH channel-open scheduling regression coverage while one or multiple channels carry sustained bidirectional traffic, including a non-reading destination that forces TCP backpressure. Report P50/P95/P99/max open latency and compare against an idle baseline.
+
+## [0.0.4] — persistent diagnostic logging (2026-12-01)
+
+### Reliability
+- Update process-memory metrics for the `sysinfo 0.40` fallible system initialization API, restoring CI and keeping metrics collection best-effort when initialization fails.
+
+### Diagnostics
+- Add `--log-file <FILE>` to persist the existing formatted logs while retaining stderr/UI output and `RUST_LOG` filtering.
+- Rotate log files daily in UTC and append to the current day's file across process restarts.
+- Use a bounded, lossy background logging worker so file I/O does not block proxy tasks; report dropped-line counts at shutdown and drain the worker on graceful shutdown.
+- Accept `--noui` as an alias for `--no-ui`.
+
+### Validation
+- Add tests for daily log-file creation/flush, invalid log paths, and CLI argument compatibility.
+
+This release adds diagnostics only; it does not change SSH Session scheduling, channel flow control, or tunnel behavior. It does not claim Production Ready; see [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
 
 ## [0.0.3] — request tracing and connection diagnostics (2026-11-30)
 

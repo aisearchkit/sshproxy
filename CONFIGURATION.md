@@ -112,7 +112,10 @@ Ctrl+C restores the terminal and exits with status 130. SIGTERM performs the sam
 shutdown and exits with status 0 so systemd treats an intentional stop as successful. The bar is not
 drawn on terminals smaller than 40x8. Use `--no-ui` for plain log output; it is also
 off automatically when stderr is not a terminal (pipes, files, services) and with
-`--log-format systemd`. The totals are also exported on `/metrics` as
+`--log-format systemd`. Add `--log-file ./logs/sshproxy.log` to persist logs while
+keeping the normal stderr/journald output. The directory is created automatically and
+files rotate daily in UTC (for example, `sshproxy.2026-12-01.log`). File writes run on a
+background worker. The totals are also exported on `/metrics` as
 `sshproxy_tunnel_sent_bytes_total` and `sshproxy_tunnel_received_bytes_total`.
 
 ## Jump host

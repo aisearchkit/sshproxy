@@ -14,8 +14,8 @@ mod trace;
 mod tunnel;
 mod ui;
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ use russh::keys::PublicKey as SSHPublicKey;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::{net, task};
+use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 #[derive(Copy, Clone, PartialEq, ValueEnum, Default)]
 enum LogFormat {
@@ -63,9 +65,12 @@ struct Args {
   /// Log format
   #[arg(long = "log-format", value_name = "FORMAT", value_enum, default_value_t)]
   log_format: LogFormat,
+  /// Append logs to a daily-rotated file (for example, ./logs/sshproxy.log)
+  #[arg(long = "log-file", value_name = "FILE")]
+  log_file: Option<PathBuf>,
   /// Plain log output on stderr: no screen clearing, no status bar. Implied when stderr
   /// is not a terminal or `--log-format systemd` is used
-  #[arg(long = "no-ui")]
+  #[arg(long = "no-ui", visible_alias = "noui")]
   no_ui: bool,
 }
 
@@ -89,6 +94,116 @@ async fn main() -> ExitCode {
     .await
     .map(|_| ExitCode::SUCCESS)
     .unwrap_or_else(|e| e)
+}
+
+/// Sends each formatted log line to the normal output and the background file appender.
+/// The file side is non-blocking, so slow disk I/O does not stall Tokio tasks.
+struct TeeLogWriter {
+  output: Box<dyn Write + Send>,
+  file: tracing_appender::non_blocking::NonBlocking,
+}
+
+impl Write for TeeLogWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    self.output.write_all(buf)?;
+    self.file.write_all(buf)?;
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    self.output.flush()?;
+    self.file.flush()
+  }
+}
+
+fn report_dropped_log_lines(counter: Option<&ErrorCounter>, ui: Option<&Arc<ui::Ui>>) {
+  let dropped = counter.map_or(0, ErrorCounter::dropped_lines);
+  if dropped == 0 {
+    return;
+  }
+  let message = format!("file log queue was saturated; {dropped} log lines were dropped");
+  if let Some(ui) = ui {
+    ui.push_alert(Level::Warn, &message);
+  } else {
+    eprintln!("WARNING: {message}");
+  }
+}
+
+fn rolling_log_appender(path: &Path) -> io::Result<RollingFileAppender> {
+  let parent = path
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or(Path::new("."));
+  let prefix = path
+    .file_stem()
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "log file path must include a filename"))?
+    .to_string_lossy()
+    .into_owned();
+  let suffix = path.extension().map(|value| value.to_string_lossy().into_owned());
+  let mut builder = RollingFileAppender::builder()
+    .rotation(Rotation::DAILY)
+    .filename_prefix(prefix);
+  if let Some(suffix) = suffix {
+    builder = builder.filename_suffix(suffix);
+  }
+  builder.build(parent).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod logging_tests {
+  use super::*;
+  use std::fs;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  #[test]
+  fn daily_log_appender_writes_and_flushes_before_guard_drop_returns() {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("sshproxy-log-test-{}-{unique}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let requested_path = directory.join("sshproxy.log");
+    let appender = rolling_log_appender(&requested_path).unwrap();
+    let (mut writer, guard) = tracing_appender::non_blocking(appender);
+    writer.write_all(b"first process\n").unwrap();
+    drop(writer);
+    drop(guard);
+
+    // A second process on the same UTC day must append rather than truncate.
+    let appender = rolling_log_appender(&requested_path).unwrap();
+    let (mut writer, guard) = tracing_appender::non_blocking(appender);
+    writer.write_all(b"second process\n").unwrap();
+    drop(writer);
+    drop(guard);
+
+    let entries = fs::read_dir(&directory)
+      .unwrap()
+      .collect::<Result<Vec<_>, _>>()
+      .unwrap();
+    assert_eq!(entries.len(), 1, "one daily log file should be created");
+    let content = fs::read_to_string(entries[0].path()).unwrap();
+    assert_eq!(content, "first process\nsecond process\n");
+    fs::remove_dir_all(directory).unwrap();
+  }
+
+  #[test]
+  fn log_file_path_must_have_a_filename() {
+    assert!(rolling_log_appender(Path::new(".")).is_err());
+  }
+
+  #[test]
+  fn no_ui_alias_and_log_file_argument_are_accepted() {
+    let args = Args::try_parse_from([
+      "sshproxy",
+      "--config",
+      "config.yml",
+      "--noui",
+      "--log-file",
+      "logs/sshproxy.log",
+    ])
+    .unwrap();
+    assert!(args.no_ui);
+    assert_eq!(args.log_file, Some(PathBuf::from("logs/sshproxy.log")));
+  }
 }
 
 const MAX_TUNNEL_BUFFER_BUDGET: usize = 512 * 1024 * 1024;
@@ -188,7 +303,27 @@ async fn main_with_result() -> Result<(), ExitCode> {
 
   let mut logger_builder = env_logger::builder();
   logger_builder.filter_level(log::LevelFilter::Info).parse_default_env();
+  // Keep the guard alive for the entire proxy lifetime; dropping it drains the
+  // bounded background writer and joins its worker thread.
+  let (file_writer, _log_file_guard): (Option<tracing_appender::non_blocking::NonBlocking>, Option<WorkerGuard>) =
+    if let Some(path) = &args.log_file {
+      let appender = rolling_log_appender(path).map_err(|e| {
+        eprintln!("Failed to initialize log file `{}`: {e}", path.display());
+        ExitCode::from(3)
+      })?;
+      let (writer, guard) = tracing_appender::non_blocking(appender);
+      (Some(writer), Some(guard))
+    } else {
+      (None, None)
+    };
+  let log_drop_counter = file_writer.as_ref().map(|writer| writer.error_counter());
   if args.log_format == LogFormat::Systemd {
+    if let Some(file) = file_writer.clone() {
+      logger_builder.target(Target::Pipe(Box::new(TeeLogWriter {
+        output: Box::new(io::stderr()),
+        file,
+      })));
+    }
     logger_builder.write_style(WriteStyle::Never);
     logger_builder.format(|f, record| {
       let priority = match record.level() {
@@ -201,12 +336,26 @@ async fn main_with_result() -> Result<(), ExitCode> {
       writeln!(f, "<{}>{}: {}", priority, record.target(), record.args())
     });
   } else {
-    if let Some(ui) = &ui {
-      // Log lines go through the UI so they land in the scroll region above the status
-      // bar; colours are on because the target is no longer detected as a terminal.
-      logger_builder
-        .target(Target::Pipe(Box::new(ui::UiWriter::new(ui.clone()))))
-        .write_style(WriteStyle::Always);
+    let output: Option<Box<dyn Write + Send>> = if let Some(ui) = &ui {
+      Some(Box::new(ui::UiWriter::new(ui.clone())))
+    } else if file_writer.is_some() {
+      Some(Box::new(io::stderr()))
+    } else {
+      None
+    };
+    match (output, file_writer.clone()) {
+      (Some(output), Some(file)) => {
+        logger_builder.target(Target::Pipe(Box::new(TeeLogWriter { output, file })));
+        // A single formatted record is written to both destinations; avoid ANSI
+        // escapes in the persistent log file (the UI remains readable without color).
+        logger_builder.write_style(WriteStyle::Never);
+      }
+      (Some(output), None) => {
+        logger_builder
+          .target(Target::Pipe(output))
+          .write_style(WriteStyle::Always);
+      }
+      (None, _) => {}
     }
     let ui = ui.clone();
     // Use an unambiguous UTC timestamp. Local-time offset lookup relies on
@@ -432,6 +581,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
         }
       }).await;
       if drained.is_err() {
+        report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
         log::warn!("Graceful shutdown deadline exceeded; aborting remaining connections and exiting process");
         // Some detached russh/Tokio tasks may not finish cooperatively when their
         // transport is wedged. Waiting for cancellation or runtime destruction
@@ -440,6 +590,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
         // reclaim every remaining descriptor and task at this hard boundary.
         std::process::exit(0);
       }
+      report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
       Err(ExitCode::from(code))
     }
     Some(result) = servers.join_next() => {
@@ -451,6 +602,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
       let _ = shutdown_tx.send(true);
       servers.abort_all();
       while servers.join_next().await.is_some() {}
+      report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
       Err(ExitCode::from(5))
     }
   }

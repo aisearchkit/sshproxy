@@ -49,6 +49,19 @@ For more detail, run with `RUST_LOG=debug`:
 RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui
 ```
 
+To keep a persistent diagnostic log while still printing to stderr, add `--log-file`:
+
+```bash
+RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui --log-file ./logs/sshproxy.log
+```
+
+The directory is created automatically. Files are appended to and rotated daily in UTC;
+for the example above, names look like `logs/sshproxy.2026-12-01.log`. File writes use a
+background worker so disk latency does not block proxy tasks. If the bounded queue is
+saturated, dropped log-line counts are reported at shutdown. `--log-file` can also be
+used with the interactive UI or `--log-format systemd`. The `--noui` spelling is accepted
+as an alias for `--no-ui`.
+
 ## Documentation
 
 - [Changelog](CHANGELOG.md)

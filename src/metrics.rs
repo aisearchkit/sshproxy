@@ -495,7 +495,7 @@ pub fn process_resident_memory_bytes() -> Option<u64> {
   let pid = sysinfo::get_current_pid().ok()?;
   // Refresh just this one process (memory only) rather than scanning every process
   // and every system component, which is what `new_all` + `refresh_all` did per scrape.
-  let mut sys = System::new();
+  let mut sys = System::new().ok()?;
   sys.refresh_processes_specifics(
     ProcessesToUpdate::Some(&[pid]),
     true,
