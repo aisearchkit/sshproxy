@@ -28,12 +28,13 @@ Fill in a config file:
 proxy:
   http:
     listen: 127.0.0.1:2080
+    #upstream_handshake_timeout: 10s  # HTTP/1 handshake over the SSH tunnel
+    #request_body_timeout: 60s  # client request-body forwarding to upstream
+    #response_header_timeout: 10s  # wait for upstream response headers after body flush
   socks5:
     listen: 127.0.0.1:3080
-  #connect_timeout: 10s
-  #request_timeout: 10s  # legacy fallback for HTTP phase timeouts/handshake; also used by SOCKS5 negotiation
-  #http_request_body_timeout: 60s  # HTTP upload/body-forwarding deadline; defaults to request_timeout
-  #http_response_timeout: 10s  # wait for upstream response headers after upload; defaults to request_timeout
+    #negotiation_timeout: 10s  # SOCKS5 greeting, command parsing and reply
+  #connect_timeout: 10s  # SSH channel-open deadline, shared by HTTP and SOCKS5
   #buffer_size: 32K
   #max_connections: 1024  # default 1024; aggregate copy buffers are capped at 512 MiB
   #allow_unauthenticated_remote: true  # all non-loopback proxy/metrics listeners; firewall required
@@ -90,20 +91,32 @@ ssh:
   #max_packet_size: 32K
 ```
 
-For plain HTTP forwarding, `http_request_body_timeout` bounds streaming the request body
-from the client through the upstream transport. The timer completes only after Hyper has
-consumed the final body frame and the upstream writer's flush succeeds; the proxy does
-not buffer the whole upload. `http_response_timeout` starts after that point and bounds
-waiting for upstream response headers (not the streamed response body). Both default to
-`request_timeout` when omitted, preserving the previous configuration behavior. For
-example, keep the upload deadline at 10 seconds while allowing up to 30 seconds for the
-upstream application to begin responding:
+HTTP timeout settings are scoped under `proxy.http` because they govern distinct stages
+of plain HTTP forwarding:
+
+- `upstream_handshake_timeout` bounds the HTTP/1 handshake over the SSH tunnel (default
+  10 seconds).
+- `request_body_timeout` bounds streaming the request body from the client through the
+  upstream transport (default 60 seconds). The timer completes only after Hyper has
+  consumed the final body frame and the upstream writer's flush succeeds; uploads are
+  not buffered in memory.
+- `response_header_timeout` starts after that point and bounds waiting for upstream
+  response headers (default 10 seconds). It does not limit streaming the response body.
+
+`proxy.socks5.negotiation_timeout` independently bounds SOCKS5 greeting, command parsing,
+and success/failure reply operations (default 10 seconds). `proxy.connect_timeout` bounds
+SSH channel opening for either protocol (default 10 seconds). There is no shared request
+timeout or fallback between these settings.
+
+For example, allow a 60-second upload while giving the upstream application 30 seconds to
+begin responding:
 
 ```yaml
 proxy:
-  request_timeout: 10s
-  http_request_body_timeout: 10s
-  http_response_timeout: 30s
+  http:
+    listen: 127.0.0.1:2080
+    request_body_timeout: 60s
+    response_header_timeout: 30s
 ```
 
 A response-header timeout can occur after the request has already been sent upstream;

@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.8] — protocol-scoped timeout configuration (2026-12-01)
+
+### Configuration
+- Remove the shared `proxy.request_timeout` setting and all fallback behavior. Scope HTTP timeouts under `proxy.http` (`upstream_handshake_timeout`, `request_body_timeout`, `response_header_timeout`) and SOCKS5 negotiation under `proxy.socks5.negotiation_timeout`; retain `proxy.connect_timeout` solely for SSH channel opening.
+- Set independent defaults: HTTP upstream handshake 10s, request-body forwarding 60s, response-header wait 10s, SOCKS5 negotiation 10s, and SSH channel open 10s. Existing configurations using `proxy.request_timeout` must be updated.
+
+### Tests
+- Verify per-protocol timeout parsing and rejection of the removed shared timeout key.
+
 ## [0.0.7] — separate HTTP upload and response deadlines (2026-12-01)
 
 ### HTTP proxy

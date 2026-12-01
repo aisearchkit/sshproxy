@@ -349,11 +349,23 @@ mod ssh_tuning_tests {
   }
 }
 
+pub const DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HTTP_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpProxyConfig {
   #[serde(rename = "listen")]
   pub listen_addr: SocketAddr,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub upstream_handshake_timeout: Option<Duration>,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub request_body_timeout: Option<Duration>,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub response_header_timeout: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -361,6 +373,8 @@ pub struct HttpProxyConfig {
 pub struct Socks5ProxyConfig {
   #[serde(rename = "listen")]
   pub listen_addr: SocketAddr,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub negotiation_timeout: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -377,17 +391,6 @@ pub struct ProxyConfig {
   pub socks5: Option<Socks5ProxyConfig>,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
   pub connect_timeout: Option<Duration>,
-  /// Legacy shared timeout; defaults to 10s and remains the fallback for HTTP phase
-  /// deadlines, the HTTP upstream handshake, and SOCKS5 negotiation.
-  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub request_timeout: Option<Duration>,
-  /// HTTP forward-proxy request-body streaming deadline; falls back to request_timeout.
-  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub http_request_body_timeout: Option<Duration>,
-  /// HTTP forward-proxy wait for upstream response headers after request body completion;
-  /// falls back to request_timeout.
-  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub http_response_timeout: Option<Duration>,
   #[serde(default, deserialize_with = "deserialize_proxy_buffer_size")]
   pub buffer_size: Option<usize>,
   /// Maximum simultaneous client connections across HTTP and SOCKS5 listeners.
@@ -405,14 +408,47 @@ mod proxy_timeout_tests {
   use super::*;
 
   #[test]
-  fn http_body_and_response_timeouts_are_independently_configurable() {
+  fn protocol_timeouts_are_independently_configurable() {
     let config: ProxyConfig = serde_saphyr::from_reader(
-      "http_request_body_timeout: 60s\nhttp_response_timeout: 10s\nrequest_timeout: 10s\n".as_bytes(),
+      "http:\n    listen: 127.0.0.1:2080\n    upstream_handshake_timeout: 7s\n    request_body_timeout: 60s\n    response_header_timeout: 15s\nsocks5:\n  listen: 127.0.0.1:3080\n  negotiation_timeout: 8s\n".as_bytes(),
     )
     .unwrap();
-    assert_eq!(config.request_timeout, Some(Duration::from_secs(10)));
-    assert_eq!(config.http_request_body_timeout, Some(Duration::from_secs(60)));
-    assert_eq!(config.http_response_timeout, Some(Duration::from_secs(10)));
+    let http = config.http.unwrap();
+    let socks5 = config.socks5.unwrap();
+    assert_eq!(http.upstream_handshake_timeout, Some(Duration::from_secs(7)));
+    assert_eq!(http.request_body_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(http.response_header_timeout, Some(Duration::from_secs(15)));
+    assert_eq!(socks5.negotiation_timeout, Some(Duration::from_secs(8)));
+  }
+
+  #[test]
+  fn removed_legacy_timeout_keys_are_rejected() {
+    for key in ["request_timeout", "http_request_body_timeout", "http_response_timeout"] {
+      let yaml = format!("{key}: 10s\n");
+      let config: Result<ProxyConfig, _> = serde_saphyr::from_reader(yaml.as_bytes());
+      assert!(
+        config.is_err(),
+        "removed legacy key {key} must not be silently accepted"
+      );
+    }
+  }
+
+  #[test]
+  fn protocol_timeouts_default_independently() {
+    let config: ProxyConfig =
+      serde_saphyr::from_reader("http:\n    listen: 127.0.0.1:2080\nsocks5:\n  listen: 127.0.0.1:3080\n".as_bytes())
+        .unwrap();
+    let http = config.http.unwrap();
+    let socks5 = config.socks5.unwrap();
+    assert_eq!(http.upstream_handshake_timeout, None);
+    assert_eq!(http.request_body_timeout, None);
+    assert_eq!(http.response_header_timeout, None);
+    assert_eq!(socks5.negotiation_timeout, None);
+    assert_eq!(DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(DEFAULT_HTTP_REQUEST_BODY_TIMEOUT, Duration::from_secs(60));
+    assert_eq!(DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT, Duration::from_secs(10));
   }
 }
 

@@ -25,7 +25,7 @@ use crate::metrics::Metrics;
 
 pub struct Config {
   pub connect_timeout: Duration,
-  pub request_timeout: Duration,
+  pub negotiation_timeout: Duration,
   pub buffer_size: usize,
   pub connection_limit: Arc<Semaphore>,
 }
@@ -156,7 +156,7 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
 ) {
   let RequestMeta { conn_nr, trace, src } = request;
   let request_started = Instant::now();
-  let req_deadline = request_started.add(config.request_timeout);
+  let req_deadline = request_started.add(config.negotiation_timeout);
   let proto = match timeout_at(req_deadline, Socks5ServerProtocol::accept_no_auth(stream)).await {
     Ok(Ok(proto)) => proto,
     Ok(Err(e)) => {
@@ -234,11 +234,11 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
         "trace={} #{conn_nr}: returning SOCKS5 failure reply {reply:?} for {dst}",
         trace.id
       );
-      let _ = timeout(config.request_timeout, proto.reply_error(&reply)).await;
+      let _ = timeout(config.negotiation_timeout, proto.reply_error(&reply)).await;
       return;
     }
   };
-  let mut stream = match timeout(config.request_timeout, proto.reply_success(REPLY_ADDR)).await {
+  let mut stream = match timeout(config.negotiation_timeout, proto.reply_success(REPLY_ADDR)).await {
     Ok(Ok(stream)) => stream,
     Ok(Err(e)) => {
       log::warn!(
@@ -366,7 +366,7 @@ mod tests {
       listener,
       Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(3),
+        negotiation_timeout: Duration::from_secs(3),
         buffer_size: 1024,
         connection_limit: Arc::new(Semaphore::new(4)),
       },
@@ -484,7 +484,7 @@ mod tests {
       listener,
       Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(2),
+        negotiation_timeout: Duration::from_secs(2),
         buffer_size: 1024,
         connection_limit: Arc::new(Semaphore::new(8)),
       },

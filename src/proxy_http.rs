@@ -48,9 +48,9 @@ use crate::metrics::{ActiveConnGuard, Metrics};
 
 pub struct Config {
   pub connect_timeout: Duration,
-  pub request_timeout: Duration,
+  pub upstream_handshake_timeout: Duration,
   pub request_body_timeout: Duration,
-  pub response_timeout: Duration,
+  pub response_header_timeout: Duration,
   pub buffer_size: usize,
   pub connection_limit: Arc<Semaphore>,
 }
@@ -571,7 +571,8 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
   let (body_done_tx, mut body_done_rx) = oneshot::channel();
   let progress = Arc::new(RequestProgress::new(body_done_tx));
   let io = TokioIo::new(FlushSignalIo::new(conn, progress.clone()));
-  let (mut sender, upstream_conn) = match timeout(config.request_timeout, client_http1::handshake(io)).await {
+  let (mut sender, upstream_conn) = match timeout(config.upstream_handshake_timeout, client_http1::handshake(io)).await
+  {
     Ok(Ok(pair)) => pair,
     Ok(Err(e)) => {
       log::warn!(
@@ -638,8 +639,8 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
 
   enum RequestWait {
     Response(Result<Response<body::Incoming>, hyper::Error>),
-    BodyTimeout,
-    ResponseTimeout { waited: Duration },
+    RequestBodyTimeout,
+    ResponseHeaderTimeout { waited: Duration },
   }
 
   let mut body_flushed_at = None;
@@ -655,9 +656,9 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
             trace.id,
             crate::log_throttle::human_duration(body_completed_at.duration_since(request_started))
           );
-          match timeout(config.response_timeout, &mut send_request).await {
+          match timeout(config.response_header_timeout, &mut send_request).await {
             Ok(result) => RequestWait::Response(result),
-            Err(_) => RequestWait::ResponseTimeout { waited: body_completed_at.elapsed() },
+            Err(_) => RequestWait::ResponseHeaderTimeout { waited: body_completed_at.elapsed() },
           }
         }
         Ok(Err(_)) => {
@@ -668,12 +669,12 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
             trace.id
           );
           let response_started = Instant::now();
-          match timeout(config.response_timeout, &mut send_request).await {
+          match timeout(config.response_header_timeout, &mut send_request).await {
             Ok(result) => RequestWait::Response(result),
-            Err(_) => RequestWait::ResponseTimeout { waited: response_started.elapsed() },
+            Err(_) => RequestWait::ResponseHeaderTimeout { waited: response_started.elapsed() },
           }
         }
-        Err(_) => RequestWait::BodyTimeout,
+        Err(_) => RequestWait::RequestBodyTimeout,
       }
     }
   };
@@ -703,7 +704,7 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
       );
       return simple_response(502, format!("#{conn_nr}: Upstream request failed: {e}"));
     }
-    RequestWait::BodyTimeout => {
+    RequestWait::RequestBodyTimeout => {
       upstream_abort.abort();
       log::warn!(
         "trace={} #{conn_nr} http_forward request body forwarding timed out for {dst} after {} (request_elapsed={})",
@@ -713,7 +714,7 @@ async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
       );
       return simple_response(504, format!("#{conn_nr}: Upstream request body forwarding timed out"));
     }
-    RequestWait::ResponseTimeout { waited } => {
+    RequestWait::ResponseHeaderTimeout { waited } => {
       upstream_abort.abort();
       log::warn!(
         "trace={} #{conn_nr} http_forward waiting for upstream response headers timed out for {dst} after {} (request_elapsed={})",
@@ -844,9 +845,9 @@ mod connect_e2e_tests {
       listener,
       Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(3),
+        upstream_handshake_timeout: Duration::from_secs(3),
         request_body_timeout: Duration::from_secs(3),
-        response_timeout: Duration::from_secs(3),
+        response_header_timeout: Duration::from_secs(3),
         buffer_size: 1024,
         connection_limit: Arc::new(Semaphore::new(4)),
       },
@@ -887,7 +888,7 @@ mod connect_e2e_tests {
   }
 
   #[tokio::test]
-  async fn response_timeout_starts_after_request_body_is_flushed() {
+  async fn response_header_timeout_starts_after_request_body_is_flushed() {
     let (proxy_stream, mut upstream) = tokio::io::duplex(16);
     let connector = Arc::new(TestConnector::connected(proxy_stream));
     let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -897,9 +898,9 @@ mod connect_e2e_tests {
       listener,
       Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(1),
+        upstream_handshake_timeout: Duration::from_secs(1),
         request_body_timeout: Duration::from_secs(2),
-        response_timeout: Duration::from_millis(350),
+        response_header_timeout: Duration::from_millis(350),
         buffer_size: 1024,
         connection_limit: Arc::new(Semaphore::new(4)),
       },
@@ -911,7 +912,7 @@ mod connect_e2e_tests {
 
     let upstream_task = tokio::spawn(async move {
       // Deliberately delay reading a body larger than the duplex buffer, then delay
-      // the response too. Combined elapsed time exceeds response_timeout, but each
+      // the response too. Combined elapsed time exceeds response_header_timeout, but each
       // phase is within its own deadline.
       tokio::time::sleep(Duration::from_millis(250)).await;
       let mut request = Vec::new();

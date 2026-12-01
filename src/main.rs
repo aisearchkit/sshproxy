@@ -226,10 +226,10 @@ async fn main_with_result() -> Result<(), ExitCode> {
   })?;
 
   let allow_unauthenticated_remote = config.proxy.allow_unauthenticated_remote;
-  let connect_timeout = config.proxy.connect_timeout.unwrap_or(Duration::from_secs(10));
-  let request_timeout = config.proxy.request_timeout.unwrap_or(Duration::from_secs(10));
-  let http_request_body_timeout = config.proxy.http_request_body_timeout.unwrap_or(request_timeout);
-  let http_response_timeout = config.proxy.http_response_timeout.unwrap_or(request_timeout);
+  let connect_timeout = config
+    .proxy
+    .connect_timeout
+    .unwrap_or(config::DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT);
   let buffer_size = config.proxy.buffer_size.unwrap_or(32 * 1024);
   let max_connections = config.proxy.max_connections.unwrap_or(1024);
   if !buffer_budget_within_limit(max_connections, buffer_size) {
@@ -258,7 +258,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
     ExitCode::from(3)
   })?;
 
-  let http_listener = match config.proxy.http {
+  let http_listener = match &config.proxy.http {
     Some(http_config) => net::TcpListener::bind(http_config.listen_addr)
       .await
       .map(Some)
@@ -269,7 +269,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
       })?,
     None => None,
   };
-  let socks5_listener = match config.proxy.socks5 {
+  let socks5_listener = match &config.proxy.socks5 {
     Some(socks5_config) => net::TcpListener::bind(socks5_config.listen_addr)
       .await
       .map(Some)
@@ -537,11 +537,18 @@ async fn main_with_result() -> Result<(), ExitCode> {
   let (shutdown_tx, shutdown_rx) = watch::channel(false);
   let mut servers = JoinSet::new();
   if let Some(listener) = http_listener {
+    let listener_config = config.proxy.http.as_ref().expect("HTTP listener config must exist");
     let proxy_config = proxy_http::Config {
       connect_timeout,
-      request_timeout,
-      request_body_timeout: http_request_body_timeout,
-      response_timeout: http_response_timeout,
+      upstream_handshake_timeout: listener_config
+        .upstream_handshake_timeout
+        .unwrap_or(config::DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT),
+      request_body_timeout: listener_config
+        .request_body_timeout
+        .unwrap_or(config::DEFAULT_HTTP_REQUEST_BODY_TIMEOUT),
+      response_header_timeout: listener_config
+        .response_header_timeout
+        .unwrap_or(config::DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT),
       buffer_size,
       connection_limit: connection_limit.clone(),
     };
@@ -555,9 +562,12 @@ async fn main_with_result() -> Result<(), ExitCode> {
     ));
   }
   if let Some(listener) = socks5_listener {
+    let listener_config = config.proxy.socks5.as_ref().expect("SOCKS5 listener config must exist");
     let proxy_config = proxy_socks5::Config {
       connect_timeout,
-      request_timeout,
+      negotiation_timeout: listener_config
+        .negotiation_timeout
+        .unwrap_or(config::DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT),
       buffer_size,
       connection_limit: connection_limit.clone(),
     };
@@ -708,9 +718,9 @@ mod production_safety_tests {
       http_listener,
       crate::proxy_http::Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(5),
+        upstream_handshake_timeout: Duration::from_secs(5),
         request_body_timeout: Duration::from_secs(5),
-        response_timeout: Duration::from_secs(5),
+        response_header_timeout: Duration::from_secs(5),
         buffer_size: 1024,
         connection_limit: limit.clone(),
       },
@@ -723,7 +733,7 @@ mod production_safety_tests {
       socks_listener,
       crate::proxy_socks5::Config {
         connect_timeout: Duration::from_secs(1),
-        request_timeout: Duration::from_secs(5),
+        negotiation_timeout: Duration::from_secs(5),
         buffer_size: 1024,
         connection_limit: limit.clone(),
       },
