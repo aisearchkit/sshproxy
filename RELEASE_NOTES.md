@@ -1,26 +1,19 @@
-## sshproxy 0.0.4 — Persistent diagnostic logging
+# sshproxy 0.0.5 — SSH channel close correctness
 
-This release adds optional persistent logs for diagnosing long-running proxy and SSH channel behavior.
+This release fixes a remote SSH channel-close edge case that could leave an established proxy tunnel waiting indefinitely.
 
-### Highlights
+### Reliability
 
-- Add `--log-file <FILE>` to write the same logs to a daily-rotated UTC file while preserving stderr/UI output and `RUST_LOG` filtering.
-- Append to the current day's file after restart; create the parent directory automatically.
-- Send file writes through a bounded background worker to avoid blocking proxy tasks on disk I/O; report any dropped-line count if the queue saturates.
-- Drain pending log writes during graceful shutdown.
-- Accept `--noui` as an alias for `--no-ui`.
-- Update process-memory metrics for `sysinfo 0.40`; metrics collection remains best-effort if system initialization fails.
+- Treat SSH `CHANNEL_CLOSE` as terminal read-side EOF even when the peer does not send `CHANNEL_EOF` first.
+- Prevent the channel reader from remaining pending and repeatedly self-waking after the peer has closed the channel.
+- Preserve existing full-duplex copying, half-close propagation, SSH flow control, and Session scheduling.
 
-### Usage
+### Regression coverage
 
-```bash
-RUST_LOG=debug sshproxy -c ~/sshproxy.yml --noui --log-file ./logs/sshproxy.log
-```
+- Add a focused vendored-russh regression test for standalone `CHANNEL_CLOSE`.
+- Retain explicit `CHANNEL_EOF` behavior coverage.
+- Run the existing HTTP CONNECT, SOCKS5, TLS, OpenSSH, load/backpressure, and shutdown regression suites.
 
-The example produces files such as `logs/sshproxy.2026-12-01.log`.
+This is a targeted protocol correctness fix. It does not change SSH queue priority, queue capacity, window accounting, packet scheduling, or reconnect policy. It does not claim Production Ready; see [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.5/PRODUCTION_READINESS.md).
 
-### Validation
-
-This release contains no changes to SSH Session scheduling, channel flow control, or tunnel behavior. Automated test and integration results are reported in the release workflow. This release does not claim Production Ready; see [PRODUCTION_READINESS.md](https://github.com/aisearchkit/sshproxy/blob/v0.0.4/PRODUCTION_READINESS.md).
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.3...v0.0.4
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.4...v0.0.5

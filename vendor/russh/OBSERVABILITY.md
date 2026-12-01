@@ -4,7 +4,7 @@ This directory vendors the exact `russh 0.65.4` crate selected by `Cargo.lock`.
 The original crates.io package checksum was
 `569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7`.
 
-The source changes add opt-in debug diagnostics for the client Session's
+The source changes include a small channel-read correctness fix and opt-in debug diagnostics for the client Session's
 `direct-tcpip` channel-open path and its actual async channel writer:
 
 - Handle sender bounded-queue capacity wait and occupancy;
@@ -20,8 +20,14 @@ identifier through the Handle queue. It is only used in debug log messages and
 is never serialized into SSH packets. The original public
 `channel_open_direct_tcpip` API remains available and keeps its behavior.
 
+`ChannelRx` also treats a received `CHANNEL_CLOSE` as terminal EOF, just like
+`CHANNEL_EOF`. SSH peers may close a channel without first sending EOF. Previously
+that message fell through the reader's ignore branch, which self-woke and remained
+pending indefinitely. This fix changes only the local read-side interpretation of
+the already-terminal SSH channel message; it does not alter packet ordering,
+channel flow control, or Session scheduling. A focused regression test covers it.
+
 No queue priority, queue capacity, drain batch size, select branch, flow-control
-rule, window accounting, or wire-protocol behavior is changed. The patch must
-remain limited to measurement. When upgrading russh, rebase these diagnostics
-onto the new upstream source and re-run the real-OpenSSH load/backpressure
-regression before changing the pinned version.
+rule, or window accounting is changed. When upgrading russh, rebase the local
+diagnostics and this close-semantics fix onto the new upstream source, then re-run
+the real-OpenSSH load/backpressure regression before changing the pinned version.

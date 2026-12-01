@@ -30,6 +30,9 @@ jobs:
       - name: test
         run: cargo test --all-targets --all-features --locked
 
+      - name: Vendored russh channel close regression
+        run: cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring channels::io::rx::tests -- --nocapture
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 
