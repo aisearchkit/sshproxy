@@ -433,11 +433,17 @@ impl ConnectReporter {
       }
     };
     let mut msg = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF: {:?}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF: {:?}; copy stage: {} {}; I/O: {error}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,
-      error.first_eof
+      error.first_eof,
+      error
+        .direction
+        .map_or_else(|| "unknown".to_string(), |direction| direction.to_string()),
+      error
+        .operation
+        .map_or_else(|| "unknown".to_string(), |operation| operation.to_string())
     );
     if let Some(FailureLine {
       failures,
