@@ -151,14 +151,22 @@ repeats three active-tunnel sshd restart cycles with FD checks, and kills/restar
 while 16 end-to-end tunnels are active. It also retains direct authentication, host-key pin,
 1024/2048 tunnel load, two-hop forwarding, mismatch and invalid-key coverage. The TLS script is
 `scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
+The OpenSSH channel-open-under-load phase reports client-visible CONNECT latency and separately
+correlates russh local queue-admission wait, Session dispatch wait, and SSH open/confirmation
+round-trip P50/P95/P99 using the per-open diagnostic ID. CI builds the integration binary
+with the non-default `test-fault-injection` feature; setting
+`SSH_PROXY_TEST_PANIC_AFTER_CHANNEL_OPEN=1` injects one panic after a real successful
+channel confirmation. Do not enable this feature in production builds.
 
 Detached SSH channel-open tasks are supervised. A task panic is treated as an uncertain
-protocol state: the owning SSH Session is disconnected so russh can tear down pending
-channel confirmations and any remote channel that may already have been created. A normal
-caller timeout does not abort an already-enqueued open task, and ordinary task completion
-or cancellation does not trigger a Session disconnect. Release builds must retain Rust
-unwind semantics for Tokio task-level panic isolation to work; do not change the release
-panic strategy to `abort` without replacing this containment guarantee.
+protocol state: the supervisor requests disconnect on the owning SSH Session so russh
+can tear down pending channel confirmations and any remote channel that may already have
+been created. The caller does not proceed into another open until that fail-closed request
+has completed; it then waits for a replacement Session generation through the ordinary
+reconnect path. A normal caller timeout does not abort an already-enqueued open task, and
+ordinary task completion or cancellation does not trigger a Session disconnect. Release
+builds must retain Rust unwind semantics for Tokio task-level panic isolation to work; do
+not change the release panic strategy to `abort` without replacing this containment guarantee.
 
 SSH channel-open diagnostics correlate each request by a process-wide `trace=<id>` shared
 with its HTTP/SOCKS5 lifecycle and a separate SSH channel-open sequence number. Logs distinguish

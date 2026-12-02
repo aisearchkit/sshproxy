@@ -45,6 +45,9 @@ jobs:
       - name: build (debug)
         run: cargo build --locked
 
+      - name: Build test-only SSH panic fault-injection binary
+        run: cargo build --locked --features test-fault-injection
+
       - name: Install OpenSSH server for integration tests
         run: |
           sudo apt-get update

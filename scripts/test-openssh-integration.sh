@@ -213,11 +213,25 @@ wait_log "$log" 'Established SSH session #1' 'direct SSH session'
 probe_socks
 echo "PASS: direct OpenSSH public-key authentication, host-key pin and SOCKS5 tunnel"
 
+# Inject one panic after the first real direct-tcpip channel has been confirmed.
+# The supervisor must request disconnect on Session #1 before the connector retries;
+# the same client request must then succeed on Session #2 without killing the proxy.
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+panic_log="$work/open-task-panic.log"
+SSH_PROXY_TEST_PANIC_AFTER_CHANNEL_OPEN=1 RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$panic_log" 2>&1 & proxy_pid=$!
+wait_log "$panic_log" 'Established SSH session #1' 'panic-injection SSH session'
+probe_socks
+wait_log "$panic_log" 'channel-open background task panicked on session #1' 'injected channel-open task panic'
+wait_log "$panic_log" 'Established SSH session #2' 'replacement SSH session after injected panic'
+panic_count="$(grep -c 'channel-open background task panicked' "$panic_log" || true)"
+[[ "$panic_count" == 1 ]] || { cat "$panic_log" >&2; echo "expected exactly one injected channel-open panic, got $panic_count" >&2; exit 1; }
+echo "PASS: injected post-confirmation panic disconnected Session #1 and the same request recovered on Session #2"
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+
 # Delay sshd's TCP connect to a direct-tcpip destination past the caller's
 # channel_open_timeout, then allow it to complete. The caller must receive a SOCKS5
 # timeout, while the detached russh task must consume the late confirmation and close
 # the orphan channel instead of leaving the server-side TCP connection open.
-kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
 late_socks_port="$(free_port)"
 late_metrics_port="$(free_port)"
 late_target_port="$(free_port)"
@@ -395,6 +409,7 @@ fi
 # a single bulk channel, multiple bulk channels, and a non-reading destination that
 # forces SSH channel/TCP backpressure before new channel-open probes are issued.
 channel_open_stall_port="$(free_port)"
+channel_open_log_start="$(($(wc -l < "$log") + 1))"
 if ! timeout 45 python3 "$repo_root/scripts/test-channel-open-under-load.py" \
   --proxy-port "$socks_port" --target-host 127.0.0.1 \
   --echo-port "$echo_port" --stall-port "$channel_open_stall_port" \
@@ -406,6 +421,47 @@ if ! timeout 45 python3 "$repo_root/scripts/test-channel-open-under-load.py" \
   exit 1
 fi
 cat "$work/channel-open-under-load.log"
+# Correlate russh's local queue-admission and Session-dispatch timings with the
+# application-level channel-open response time. This separates local scheduling
+# delay from the SSH request/confirmation round trip instead of inferring one from
+# total SOCKS5 CONNECT latency.
+python3 - "$log" "$channel_open_log_start" "$echo_port" <<'PYMETRICS'
+import math, re, sys
+
+path, start_line, echo_port = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+enqueue = {}
+dispatch = {}
+round_trip = {}
+number = r"([0-9]+(?:\.[0-9]+)?)"
+for index, line in enumerate(open(path, errors="replace"), 1):
+    if index < start_line:
+        continue
+    match = re.search(r"russh_channel_open_enqueue diagnostic_id=(trace-\d+-open-\d+) destination=127\.0\.0\.1:" + re.escape(echo_port) + r" queue_send_wait_us=(\d+)", line)
+    if match:
+        enqueue[match.group(1)] = float(match.group(2)) / 1000
+    match = re.search(r"russh_channel_open_dispatch diagnostic_id=(trace-\d+-open-\d+) channel_id=\d+ destination=127\.0\.0\.1:" + re.escape(echo_port) + r" session_queue_wait_us=(\d+)", line)
+    if match:
+        dispatch[match.group(1)] = float(match.group(2)) / 1000
+    match = re.search(r"trace=(\d+) SSH channel-open #(\d+) confirmed for 127\.0\.0\.1:" + re.escape(echo_port) + r" on session #\d+ in " + number + r"(ms|s)", line)
+    if match:
+        value = float(match.group(3)) * (1 if match.group(4) == "ms" else 1000)
+        round_trip[f"trace-{match.group(1)}-open-{match.group(2)}"] = value
+
+def report(label, values):
+    if not values:
+        raise SystemExit(f"no correlated {label} diagnostics found for echo destination")
+    values.sort()
+    def pct(fraction):
+        return values[min(len(values) - 1, math.ceil(fraction * len(values)) - 1)]
+    print(f"{label}: n={len(values)} p50={pct(.50):.3f}ms p95={pct(.95):.3f}ms p99={pct(.99):.3f}ms max={values[-1]:.3f}ms", flush=True)
+
+common = set(enqueue) & set(dispatch) & set(round_trip)
+if len(common) < 10:
+    raise SystemExit(f"only {len(common)} channel-open events had all three correlated timings")
+report("russh local queue admission", [enqueue[key] for key in common])
+report("russh Session dispatch wait", [dispatch[key] for key in common])
+report("SSH channel-open request/confirmation", [round_trip[key] for key in common])
+PYMETRICS
 # The test is intentionally run without reconnects: all phases must share the
 # original single SSH session, otherwise the scheduling result would be invalid.
 session_count="$(grep -c 'Established SSH session' "$log" || true)"

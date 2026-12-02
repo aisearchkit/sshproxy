@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### SSH channel-open panic recovery
+- Do not return a failed channel-open result to the connector until the panic supervisor has completed its fail-closed disconnect request. This prevents the caller from racing into another open on the same SSH Session generation while teardown is still being initiated; panic failures now follow the normal replacement-Session retry path.
+- Add a fault-injection regression proving the panic completion signal is published only after the fail-closed action finishes.
+- Add a test-only, one-shot panic injection after a real SSH channel-open confirmation; the OpenSSH integration test verifies Session #1 is torn down and the same client request succeeds after reconnecting on Session #2.
+
+### SSH channel-open scheduling regression coverage
+- Extend the real OpenSSH bulk-transfer/backpressure test to correlate russh queue-admission wait, Session dispatch wait, and SSH CHANNEL_OPEN request/confirmation latency by diagnostic ID, reporting P50/P95/P99 independently.
+
 ### SSH channel-open lifecycle
 - Supervise detached channel-open tasks. If one panics, disconnect only the owning SSH Session generation so russh tears down any possibly orphaned remote channel and pending confirmation; normal completion and cancellation do not disconnect the session.
 - Use unwind semantics in release builds so Tokio can contain a task panic and run the fail-closed supervisor instead of aborting the whole proxy process.
