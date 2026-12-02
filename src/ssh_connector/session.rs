@@ -483,6 +483,115 @@ fn describe_disconnect(reason: &client::DisconnectReason<russh::Error>, config: 
   }
 }
 
+/// Builds the russh client configuration shared by all reconnect attempts.
+fn make_client_config(config: &Config, window_size: u32) -> Arc<client::Config> {
+  Arc::new(client::Config {
+    keepalive_interval: if config.keepalive_interval.is_zero() {
+      None
+    } else {
+      Some(config.keepalive_interval)
+    },
+    keepalive_max: config.keepalive_threshold.into(),
+    preferred: config.preferred.clone(),
+    window_size,
+    maximum_packet_size: config.max_packet_size,
+    ..Default::default()
+  })
+}
+
+/// Waits for either hop to die. With ProxyJump, the target session depends on the
+/// jump session's channel, so either disconnect invalidates the established path.
+async fn wait_for_disconnect<'a>(
+  disconnected: &'a Arc<SetOnce<client::DisconnectReason<russh::Error>>>,
+  jump: Option<&'a JumpSession>,
+) -> (&'a client::DisconnectReason<russh::Error>, bool) {
+  match jump {
+    None => (disconnected.wait().await, false),
+    Some(jump) => tokio::select! {
+      reason = disconnected.wait() => (reason, false),
+      reason = jump.disconnected.wait() => (reason, true),
+    },
+  }
+}
+
+/// Removes the dead generation before notifying its subscribers, preserving the
+/// distinction used by pending channel opens to poison only the known russh bug.
+fn invalidate_generation(
+  current: &Arc<ArcSwapOption<HandleGeneration>>,
+  generation: &HandleGeneration,
+  channel_reject_parse_bug: bool,
+) {
+  current.store(None);
+  let state = if channel_reject_parse_bug {
+    SessionState::ChannelRejectParseBug
+  } else {
+    SessionState::Dead
+  };
+  let _ = generation.invalidated_tx.send(state);
+}
+
+/// Handles the known malformed CHANNEL_OPEN_FAILURE reason separately from genuine
+/// transport instability. The caller reconnects immediately after the fixed delay.
+async fn handle_channel_reject_parse_bug(session_nr: u64, throttle: &mut LogThrottle) {
+  match throttle.record() {
+    Some((count, elapsed)) => {
+      let suffix = if count > 1 {
+        format!(" ({count} times over {})", human_duration(elapsed))
+      } else {
+        String::new()
+      };
+      log::warn!(
+        "SSH session #{session_nr} was torn down by russh because a forwarding request's rejection reason \
+         from the SSH server wasn't valid UTF-8; reconnecting{suffix}. This is not link instability."
+      );
+    }
+    None => log::debug!(
+      "Forwarding-request-rejection parse failure again (#{}), reconnecting",
+      throttle.count()
+    ),
+  }
+  tokio::time::sleep(CHANNEL_REJECT_BUG_RECONNECT_DELAY).await;
+}
+
+/// Logs and applies the recovery policy for an ordinary established-session loss.
+/// A healthy-lived session resets the instability curve; a quick death backs off.
+async fn recover_after_disconnect(
+  lived: Duration,
+  reason_text: String,
+  quick_death_throttle: &mut LogThrottle,
+  unstable_link_delay: Duration,
+  config: &Config,
+) -> Duration {
+  if lived >= MIN_HEALTHY_LIFETIME {
+    log::error!("{reason_text}; reconnecting");
+    quick_death_throttle.reset();
+    return config.backoff_min_delay;
+  }
+
+  match quick_death_throttle.record() {
+    Some((count, elapsed)) => {
+      let suffix = if count > 1 {
+        format!(" ({count} quick disconnects over {})", human_duration(elapsed))
+      } else {
+        String::new()
+      };
+      log::error!(
+        "{reason_text}{suffix}; link looks unstable, reconnecting in {}",
+        human_duration(unstable_link_delay)
+      );
+    }
+    None => log::debug!(
+      "{reason_text} (quick disconnect #{}); reconnecting in {}",
+      quick_death_throttle.count(),
+      human_duration(unstable_link_delay)
+    ),
+  }
+  tokio::time::sleep(unstable_link_delay).await;
+  unstable_link_delay
+    .mul_f32(config.backoff_factor)
+    .min(config.backoff_max_delay)
+}
+
 /// Owns the one live SSH session: connect (with backoff), publish it, wait until it
 /// dies *for its own reasons*, repeat. See the module docs for why nothing about the
 /// destinations being proxied is ever consulted here.
@@ -496,26 +605,11 @@ pub(super) async fn connector_loop(
     .with_min_delay(config.backoff_min_delay)
     .with_max_delay(config.backoff_max_delay)
     .with_factor(config.backoff_factor);
-  // `client::Config` is not `Clone`, hence the closure.
-  let make_ssh_config = |window_size: u32| {
-    Arc::new(client::Config {
-      keepalive_interval: if config.keepalive_interval.is_zero() {
-        None
-      } else {
-        Some(config.keepalive_interval)
-      },
-      keepalive_max: config.keepalive_threshold.into(),
-      preferred: config.preferred.clone(),
-      window_size,
-      maximum_packet_size: config.max_packet_size,
-      ..Default::default()
-    })
-  };
   let window_size = config.window_size;
-  let ssh_config = make_ssh_config(window_size);
+  let ssh_config = make_client_config(&config, window_size);
   // Same settings for the jump-host session, but a wider per-channel window (see
   // `BackoffContext::jump_ssh_config`).
-  let jump_ssh_config = make_ssh_config(window_size.saturating_mul(4).max(8 * 1024 * 1024));
+  let jump_ssh_config = make_client_config(&config, window_size.saturating_mul(4).max(8 * 1024 * 1024));
   let config = Arc::new(config);
 
   // A session that dies almost immediately after connecting (keepalive timeout,
@@ -592,30 +686,17 @@ pub(super) async fn connector_loop(
     // useless (the real session runs inside a channel of the jump session; the jump
     // session exists only to carry it), so wait for whichever goes first.
     let established_at = Instant::now();
-    let (disconnect_reason, jump_died_first) = match &jump {
-      None => (disconnected.wait().await, false),
-      Some(jump) => {
-        tokio::select! {
-          reason = disconnected.wait() => (reason, false),
-          reason = jump.disconnected.wait() => (reason, true),
-        }
-      }
-    };
+    let (disconnect_reason, jump_died_first) = wait_for_disconnect(&disconnected, jump.as_ref()).await;
     let lived = established_at.elapsed();
     config.metrics.record_ssh_lost();
     let is_channel_reject_bug = matches!(
-      &disconnect_reason,
+      disconnect_reason,
       client::DisconnectReason::Error(russh::Error::SshEncoding(_))
     );
     // Take the dead generation out of circulation, then let every ChannelConn (and
     // `Connector::connect`'s poisoning check) that subscribed to it find out on its
     // own, with the specific reason attached; no need to wait for them here.
-    current.store(None);
-    let _ = generation.invalidated_tx.send(if is_channel_reject_bug {
-      SessionState::ChannelRejectParseBug
-    } else {
-      SessionState::Dead
-    });
+    invalidate_generation(&current, &generation, is_channel_reject_bug);
 
     // russh tears down the *entire session* when it can't parse a field inside a
     // per-channel message -- observed concretely for CHANNEL_OPEN_FAILURE, whose
@@ -631,24 +712,7 @@ pub(super) async fn connector_loop(
     // `Connector::connect` additionally poisons the destination it was opening, so it
     // stops being able to take down session after session.
     if is_channel_reject_bug {
-      match channel_reject_bug_throttle.record() {
-        Some((count, elapsed)) => {
-          let suffix = if count > 1 {
-            format!(" ({count} times over {})", human_duration(elapsed))
-          } else {
-            String::new()
-          };
-          log::warn!(
-            "SSH session #{session_nr} was torn down by russh because a forwarding request's rejection reason \
-             from the SSH server wasn't valid UTF-8; reconnecting{suffix}. This is not link instability."
-          );
-        }
-        None => log::debug!(
-          "Forwarding-request-rejection parse failure again (#{}), reconnecting",
-          channel_reject_bug_throttle.count()
-        ),
-      }
-      tokio::time::sleep(CHANNEL_REJECT_BUG_RECONNECT_DELAY).await;
+      handle_channel_reject_parse_bug(session_nr, &mut channel_reject_bug_throttle).await;
       continue;
     }
 
@@ -675,39 +739,14 @@ pub(super) async fn connector_loop(
       ));
     }
 
-    if lived >= MIN_HEALTHY_LIFETIME {
-      // This session held up fine for a while; whatever ended it isn't evidence of an
-      // ongoing problem, so it's always worth a visible line, and it shouldn't leave
-      // the *next* cycle's storm detection or backoff inflated.
-      log::error!("{reason_text}; reconnecting");
-      quick_death_throttle.reset();
-      unstable_link_delay = config.backoff_min_delay;
-      continue;
-    }
-
-    // One line per quick death (this used to be an error line plus a warning line).
-    match quick_death_throttle.record() {
-      Some((count, elapsed)) => {
-        let suffix = if count > 1 {
-          format!(" ({count} quick disconnects over {})", human_duration(elapsed))
-        } else {
-          String::new()
-        };
-        log::error!(
-          "{reason_text}{suffix}; link looks unstable, reconnecting in {}",
-          human_duration(unstable_link_delay)
-        );
-      }
-      None => log::debug!(
-        "{reason_text} (quick disconnect #{}); reconnecting in {}",
-        quick_death_throttle.count(),
-        human_duration(unstable_link_delay)
-      ),
-    }
-    tokio::time::sleep(unstable_link_delay).await;
-    unstable_link_delay = unstable_link_delay
-      .mul_f32(config.backoff_factor)
-      .min(config.backoff_max_delay);
+    unstable_link_delay = recover_after_disconnect(
+      lived,
+      reason_text,
+      &mut quick_death_throttle,
+      unstable_link_delay,
+      &config,
+    )
+    .await;
   }
 }
 

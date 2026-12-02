@@ -433,7 +433,7 @@ impl Connector {
       // spawning requests against a dead handle during the teardown window.
       last_session_id = Some(generation.id);
 
-      let slot_result = self.pending_opens.acquire(dst);
+      let slot_result = self.pending_opens.acquire(generation.id, dst);
       if Instant::now() >= total_deadline {
         self.metrics.record_ssh_tunnel_setup_timeout();
         return Err(ConnectError::SetupTimeout {
@@ -452,7 +452,7 @@ impl Connector {
       let trace = crate::trace::current().unwrap_or_else(crate::trace::TraceContext::new);
       let trace_id = trace.id;
       let trace_elapsed = trace.started_at.elapsed();
-      let same_destination_in_flight = self.pending_opens.in_flight_for(dst);
+      let same_destination_in_flight = self.pending_opens.in_flight_for(generation.id, dst);
       let connector_wait = admitted_at.duration_since(started);
       if connector_wait >= Duration::from_millis(500) {
         log::info!(

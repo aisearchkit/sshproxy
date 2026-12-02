@@ -102,14 +102,18 @@ pub(super) const POISON_QUIET_RESET: Duration = Duration::from_secs(60 * 60);
 /// the SSH Session dies. This prevents more opens piling up for the same destination.
 pub(super) struct PendingOpenWaitGuard {
   pending: Arc<PendingOpens>,
+  generation_id: u64,
+  attempt_id: u64,
   dst: InetAddr,
   armed: bool,
 }
 
 impl PendingOpenWaitGuard {
-  pub(super) fn new(pending: Arc<PendingOpens>, dst: InetAddr) -> Self {
+  pub(super) fn new(pending: Arc<PendingOpens>, generation_id: u64, attempt_id: u64, dst: InetAddr) -> Self {
     Self {
       pending,
+      generation_id,
+      attempt_id,
       dst,
       armed: true,
     }
@@ -123,7 +127,9 @@ impl PendingOpenWaitGuard {
 impl Drop for PendingOpenWaitGuard {
   fn drop(&mut self) {
     if self.armed {
-      self.pending.mark_timed_out(&self.dst);
+      self
+        .pending
+        .mark_timed_out(self.generation_id, self.attempt_id, &self.dst);
     }
   }
 }
@@ -146,8 +152,11 @@ const _: () = assert!(MAX_PENDING_OPEN_REQUESTS >= 2048);
 
 #[derive(Default)]
 pub(super) struct PendingOpenState {
-  pub(super) map: HashMap<InetAddr, OpenState>,
+  /// Pending state is scoped to the SSH connection generation. A timed-out open on
+  /// a dead session must never suspend the same destination on its replacement.
+  pub(super) map: HashMap<(u64, InetAddr), OpenState>,
   pub(super) total_in_flight: usize,
+  next_attempt_id: u64,
 }
 
 #[derive(Default)]
@@ -157,10 +166,16 @@ pub(super) struct PendingOpens {
 
 #[derive(Default)]
 pub(super) struct OpenState {
-  pub(super) in_flight: u32,
-  /// An earlier attempt outlived its caller and has not yet completed or been ruled
-  /// out as never enqueued into the SSH Session.
-  pub(super) timed_out: bool,
+  /// Per-attempt lifecycle. `Answered` is terminal so a caller timeout racing just
+  /// after the server response cannot resurrect a suspension marker.
+  attempts: HashMap<u64, OpenAttemptState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenAttemptState {
+  Waiting,
+  TimedOut,
+  Answered,
 }
 
 /// One in-flight open attempt; released when it is cancelled before local enqueue,
@@ -168,24 +183,21 @@ pub(super) struct OpenState {
 /// caller stops waiting.
 pub(super) struct OpenSlot {
   pub(super) pending: Arc<PendingOpens>,
+  pub(super) generation_id: u64,
+  pub(super) attempt_id: u64,
   pub(super) dst: InetAddr,
 }
 
 impl PendingOpens {
-  pub(super) fn with_state_mut(&self, dst: &InetAddr, mut f: impl FnMut(&mut OpenState)) {
+  pub(super) fn acquire(self: &Arc<Self>, generation_id: u64, dst: &InetAddr) -> Result<OpenSlot, ConnectError> {
     let mut state = self.state.lock().unwrap();
-    if let Some(open) = state.map.get_mut(dst) {
-      f(open);
-    }
-  }
-
-  pub(super) fn acquire(self: &Arc<Self>, dst: &InetAddr) -> Result<OpenSlot, ConnectError> {
-    let mut state = self.state.lock().unwrap();
-    if state
-      .map
-      .get(dst)
-      .is_some_and(|open| open.timed_out && open.in_flight > 0)
-    {
+    let key = (generation_id, dst.clone());
+    if state.map.get(&key).is_some_and(|open| {
+      open
+        .attempts
+        .values()
+        .any(|attempt| *attempt == OpenAttemptState::TimedOut)
+    }) {
       return Err(ConnectError::Suspended);
     }
     if state.total_in_flight >= MAX_PENDING_OPEN_REQUESTS {
@@ -193,50 +205,75 @@ impl PendingOpens {
         max_pending: MAX_PENDING_OPEN_REQUESTS,
       });
     }
-    let open = state.map.entry(dst.clone()).or_default();
-    open.in_flight += 1;
+
+    state.next_attempt_id = state
+      .next_attempt_id
+      .checked_add(1)
+      .expect("channel-open attempt ID exhausted");
+    let attempt_id = state.next_attempt_id;
+    state
+      .map
+      .entry(key)
+      .or_default()
+      .attempts
+      .insert(attempt_id, OpenAttemptState::Waiting);
     state.total_in_flight += 1;
     Ok(OpenSlot {
       pending: self.clone(),
+      generation_id,
+      attempt_id,
       dst: dst.clone(),
     })
   }
 
-  pub(super) fn in_flight_for(&self, dst: &InetAddr) -> u32 {
-    self.state.lock().unwrap().map.get(dst).map_or(0, |open| open.in_flight)
+  pub(super) fn in_flight_for(&self, generation_id: u64, dst: &InetAddr) -> u32 {
+    self
+      .state
+      .lock()
+      .unwrap()
+      .map
+      .get(&(generation_id, dst.clone()))
+      .map_or(0, |open| open.attempts.len() as u32)
   }
 
-  pub(super) fn mark_timed_out(&self, dst: &InetAddr) {
-    self.with_state_mut(dst, |state| state.timed_out = true);
+  pub(super) fn mark_timed_out(&self, generation_id: u64, attempt_id: u64, dst: &InetAddr) {
+    let mut state = self.state.lock().unwrap();
+    if let Some(attempt) = state
+      .map
+      .get_mut(&(generation_id, dst.clone()))
+      .and_then(|open| open.attempts.get_mut(&attempt_id))
+      && *attempt == OpenAttemptState::Waiting
+    {
+      *attempt = OpenAttemptState::TimedOut;
+    }
   }
 
-  pub(super) fn mark_answered(&self, dst: &InetAddr) {
-    // A destination may have several opens in flight when the first one times
-    // out. Do not clear the circuit-breaker flag when just one of those opens
-    // answers: the other timed-out requests are still running remotely. The
-    // current request is still counted here (its OpenSlot is dropped after this
-    // method), so `in_flight == 1` means this answer drains the final outstanding
-    // request. OpenSlot::drop then removes the entry before another request can
-    // be admitted.
-    self.with_state_mut(dst, |state| {
-      if state.in_flight <= 1 {
-        state.timed_out = false;
-      }
-    });
+  pub(super) fn mark_answered(&self, generation_id: u64, attempt_id: u64, dst: &InetAddr) {
+    // Clear only this attempt's timeout marker. Other unanswered timed-out opens
+    // remain suspended until their own response or Session teardown.
+    let mut state = self.state.lock().unwrap();
+    if let Some(attempt) = state
+      .map
+      .get_mut(&(generation_id, dst.clone()))
+      .and_then(|open| open.attempts.get_mut(&attempt_id))
+    {
+      *attempt = OpenAttemptState::Answered;
+    }
   }
 }
 
 impl Drop for OpenSlot {
   fn drop(&mut self) {
     let mut state = self.pending.state.lock().unwrap();
-    let remove_entry = if let Some(open) = state.map.get_mut(&self.dst) {
-      open.in_flight = open.in_flight.saturating_sub(1);
-      open.in_flight == 0
+    let key = (self.generation_id, self.dst.clone());
+    let remove_entry = if let Some(open) = state.map.get_mut(&key) {
+      open.attempts.remove(&self.attempt_id);
+      open.attempts.is_empty()
     } else {
       false
     };
     if remove_entry {
-      state.map.remove(&self.dst);
+      state.map.remove(&key);
     }
     state.total_in_flight = state.total_in_flight.saturating_sub(1);
   }

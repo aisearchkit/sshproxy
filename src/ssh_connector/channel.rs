@@ -177,14 +177,20 @@ pub(super) async fn open_channel(
   }
   // `Handle` itself isn't `Clone`, so we clone the surrounding `Arc<HandleGeneration>`
   // and call through that instead.
-  let wait_guard = PendingOpenWaitGuard::new(slot.pending.clone(), slot.dst.clone());
+  let wait_guard = PendingOpenWaitGuard::new(
+    slot.pending.clone(),
+    slot.generation_id,
+    slot.attempt_id,
+    slot.dst.clone(),
+  );
   let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
   let cancel_guard = OpenTaskCancelGuard::new(cancel_tx);
   let generation = generation.clone();
   let dst = dst.clone();
   let src = *src;
   let (tx, rx) = tokio::sync::oneshot::channel::<ConnResult>();
-  tokio::spawn(async move {
+  let panic_generation = generation.clone();
+  let open_task = tokio::spawn(async move {
     let slot = slot; // released after pre-enqueue cancellation or a post-enqueue result/session loss
     let attempt_started_at = Instant::now();
     let mut metric_guard = ChannelOpenMetricGuard::new(context.metrics.clone());
@@ -196,7 +202,7 @@ pub(super) async fn open_channel(
       human_duration(attempt_started_at.duration_since(context.admitted_at)),
       human_duration(attempt_started_at.duration_since(context.proxy_started_at)),
       human_duration(context.trace_started_at.elapsed()),
-      slot.pending.in_flight_for(&slot.dst)
+      slot.pending.in_flight_for(slot.generation_id, &slot.dst)
     );
     let result = generation
       .handle
@@ -252,7 +258,9 @@ pub(super) async fn open_channel(
     if matches!(&result, Ok(_) | Err(russh::Error::ChannelOpenFailure(_))) {
       // The server did answer (open or refusal), however late: the destination is
       // not stuck any more.
-      slot.pending.mark_answered(&slot.dst);
+      slot
+        .pending
+        .mark_answered(slot.generation_id, slot.attempt_id, &slot.dst);
     }
     if let Err(result) = tx.send(result) {
       context.metrics.record_ssh_channel_open_late_response();
@@ -277,6 +285,36 @@ pub(super) async fn open_channel(
     }
   });
 
+  // Keep ownership of the JoinHandle in a tiny watcher. A panic after russh has
+  // accepted CHANNEL_OPEN is not recoverable by merely returning an error: the
+  // server may have created a channel whose confirmation can no longer be consumed.
+  // Fail closed by disconnecting this exact SSH generation so russh tears down all
+  // channels and pending confirmations belonging to it. Ordinary completion and
+  // cancellation are deliberately no-ops.
+  tokio::spawn(async move {
+    supervise_open_task(open_task, || async move {
+      log::error!(
+        "SSH channel-open background task panicked on session #{}; disconnecting session to prevent an orphaned remote channel",
+        panic_generation.id
+      );
+      if let Err(error) = panic_generation
+        .handle
+        .disconnect(
+          russh::Disconnect::ByApplication,
+          "sshproxy channel-open task panicked",
+          "",
+        )
+        .await
+      {
+        log::debug!(
+          "could not send fail-closed disconnect for SSH session #{} after channel-open task panic: {error}",
+          panic_generation.id
+        );
+      }
+    })
+    .await;
+  });
+
   let mut wait_guard = wait_guard;
   let mut cancel_guard = cancel_guard;
   match timeout_at(deadline, rx).await {
@@ -291,6 +329,20 @@ pub(super) async fn open_channel(
         .map(|channel| channel.take())
         .map_err(classify_channel_open_error)
     }
+  }
+}
+
+/// Awaits one detached open task and invokes `on_panic` only for an unwind panic.
+/// Keeping this separate makes the panic-vs-cancellation contract directly testable.
+async fn supervise_open_task<T, F, Fut>(task: tokio::task::JoinHandle<T>, on_panic: F)
+where
+  F: FnOnce() -> Fut,
+  Fut: Future<Output = ()>,
+{
+  if let Err(error) = task.await
+    && error.is_panic()
+  {
+    on_panic().await;
   }
 }
 
@@ -548,5 +600,54 @@ mod pending_channel_tests {
     let pending = rx.await.expect("channel result should arrive");
     let _channel = pending.take();
     assert_eq!(CLEANUPS.load(Ordering::SeqCst), 0);
+  }
+}
+
+#[cfg(test)]
+mod open_task_supervision_tests {
+  use super::*;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[tokio::test]
+  async fn panic_triggers_fail_closed_callback_exactly_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(async { panic!("injected channel-open task panic") });
+    let observed = calls.clone();
+
+    supervise_open_task(task, || async move {
+      observed.fetch_add(1, Ordering::SeqCst);
+    })
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn normal_completion_does_not_trigger_fail_closed_callback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(async { 42_u8 });
+    let observed = calls.clone();
+
+    supervise_open_task(task, || async move {
+      observed.fetch_add(1, Ordering::SeqCst);
+    })
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn task_cancellation_does_not_trigger_fail_closed_callback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let observed = calls.clone();
+
+    supervise_open_task(task, || async move {
+      observed.fetch_add(1, Ordering::SeqCst);
+    })
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
   }
 }

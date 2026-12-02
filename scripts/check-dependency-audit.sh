@@ -30,24 +30,33 @@ warnings = report.get("warnings", {})
 observed = []
 for category, entries in warnings.items():
     for item in entries:
-        advisory = item.get("advisory", {})
-        package = item.get("package", {})
+        advisory = item.get("advisory") or {}
+        package = item.get("package") or {}
         observed.append((
             category,
             item.get("kind"),
             advisory.get("id"),
             package.get("name"),
+            package.get("version"),
         ))
 
-allowed = ("unmaintained", "unmaintained", "RUSTSEC-2026-0543", "chrono")
-if any(item != allowed for item in observed) or len(observed) > 1:
+# Exact, reviewed informational notices only: chrono is wasm32-only and
+# pin-project-lite is already pinned transitively in Cargo.lock. A yanked
+# release cannot be selected by a fresh resolver, but existing lockfiles remain
+# reproducible; keep this exception version-specific and re-review on upgrades.
+allowed = {
+    ("unmaintained", "unmaintained", "RUSTSEC-2026-0543", "chrono", "0.4.45"),
+    ("yanked", "yanked", None, "pin-project-lite", "0.2.17"),
+}
+if any(item not in allowed for item in observed) or len(observed) > len(allowed):
     print("Dependency audit reported an unreviewed warning:", file=sys.stderr)
     for item in observed:
         print("  " + " / ".join(str(part) for part in item), file=sys.stderr)
     sys.exit(1)
 
 if observed:
-    print("Allowed RustSec notice: RUSTSEC-2026-0543 (chrono is unmaintained).")
+    for item in observed:
+        print("Allowed reviewed dependency notice: " + " / ".join(str(part) for part in item))
 else:
     print("No RustSec vulnerabilities or informational warnings found.")
 PY
