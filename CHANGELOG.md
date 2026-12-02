@@ -2,41 +2,37 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## [0.0.9] — SSH lifecycle and proxy architecture hardening (2026-12-02)
 
-- Remove the ineffective HTTP `upstream_handshake_timeout`: Hyper's HTTP/1 client
-  handshake only constructs local objects and performs no upstream network I/O.
-- Rename HTTP `request_body_timeout` to `request_send_timeout` because the bounded
-  operation includes request headers and body, and require the request write to flush
-  before starting the response-header deadline, including requests with an empty body.
-- Split SSH establishment timing into `session_ready_timeout`, `channel_open_timeout`,
-  and a hard `tunnel_setup_timeout` ceiling; expose the HTTP client-header deadline as
-  `proxy.http.client_header_timeout` instead of leaving it hard-coded.
-- Gracefully stop idle HTTP/metrics keep-alive connections while allowing established
-  CONNECT/SOCKS5 tunnels to drain; restore the terminal and preserve signal exit codes on
-  the hard-exit path.
-- Preserve per-destination pending-open suspension when the original client cancels while
-  an SSH channel-open is still outstanding.
-- Resolve proxy and SSH tuning defaults once at the configuration boundary, including
-  SSH channel window and packet sizes, so runtime components consume complete settings
-  without repeated fallbacks.
-- Separate pure terminal status-bar rendering from terminal lifecycle, logging and signal
-  handling so rendering can be tested independently of terminal ownership.
-- Correct the SOCKS5 mapping for SSH session-readiness failure: report GeneralFailure rather
-  than misclassifying an unavailable SSH link as a destination connection timeout.
-- Report the overall SSH connection-attempt deadline without falsely attributing it to the
-  target host when the jump-host stage may have been the one that stalled.
-- Bound DNS lookups on dedicated resolver threads across timed-out SSH reconnect attempts
-  so a stalled system resolver cannot exhaust Tokio's blocking pool or delay runtime shutdown.
-- Make the hard SSH tunnel-setup deadline win over a Session published at or after expiry;
-  do not start channel-open queue admission once the caller's total wait budget has elapsed.
-- Cancel channel-open attempts that are still waiting for local russh queue capacity when
-  their caller times out or disconnects; after enqueue, keep tracking the server response
-  and close any late successful channel. Guard the oneshot result handoff as well, so a
-  receiver dropped just after a successful send cannot orphan a confirmed SSH channel.
-- Add a real-OpenSSH delayed-connect regression: the caller times out, the server later
-  confirms the channel, and the test verifies the orphan is closed without reconnecting
-  or harming the healthy SSH Session.
+### Reliability and lifecycle
+- Separate SSH Session readiness, SSH channel-open, and total tunnel-setup deadlines; enforce each at its actual lifecycle boundary.
+- Cancel channel-open operations that have not entered russh's Session queue when the caller times out or disconnects. Continue tracking already-enqueued requests and close late successful channels.
+- Protect the channel ownership handoff against cancellation after a successful oneshot send, preventing confirmed SSH channels from being orphaned.
+- Bound DNS resolver work independently of Tokio's blocking pool so stalled system resolution cannot exhaust runtime workers or delay shutdown.
+- Gracefully close idle HTTP and metrics keep-alive connections while allowing established tunnels to drain; restore terminal state on forced shutdown.
+- Resolve proxy and SSH tuning defaults once at configuration startup, including channel window and packet sizes.
+
+### HTTP and SOCKS5 timeout semantics
+- Remove the ineffective HTTP upstream-handshake timeout: Hyper's HTTP/1 handshake is local setup, not a network exchange.
+- Rename `proxy.http.request_body_timeout` to `proxy.http.request_send_timeout`; it bounds sending request headers and body through the upstream flush.
+- Start `proxy.http.response_header_timeout` only after the complete request has been sent and flushed, including empty-body requests.
+- Add the explicit `proxy.http.client_header_timeout` setting and separate SSH `session_ready_timeout`, `channel_open_timeout`, and `tunnel_setup_timeout` settings.
+- Correct SOCKS5 error mapping for SSH Session-readiness failures and improve attribution of total SSH setup deadline failures.
+
+### Architecture and regression coverage
+- Split CLI/logging, configuration resolution, metrics server, HTTP forwarding/body lifecycle, SSH Session/channel/pending-open lifecycle, and UI rendering into focused modules.
+- Add a real OpenSSH delayed-connect regression proving that a timed-out channel-open which later succeeds is closed without reconnecting or damaging the healthy SSH Session.
+- Extend integration coverage for shutdown, low-FD recovery, TLS/FIN/RST, network impairment, backpressure, Jump Host recovery, and 1024/2048 concurrent tunnels.
+
+### Configuration migration
+- Configurations using `proxy.http.upstream_handshake_timeout` or `proxy.http.request_body_timeout` must be updated: remove the former and rename the latter to `proxy.http.request_send_timeout`.
+- Replace `proxy.connect_timeout` with `proxy.session_ready_timeout`, `proxy.channel_open_timeout`, and `proxy.tunnel_setup_timeout` as appropriate. Unknown legacy keys are rejected.
+
+### Validation and readiness
+- Main application tests: 134/134 in debug and release; vendored russh tests: 198/198.
+- Clippy, debug/release builds, rustdoc, dependency audit, and the complete OpenSSH integration regression suite passed locally.
+- CI for the merged release source passed. Cross-platform release artifacts are built and attached by the tag-triggered Release workflow.
+- This release is **not Production Ready**: a production-equivalent 6–24 hour soak, numeric throughput/latency/error SLO acceptance, and environment-specific operational sign-off remain outstanding. See `PRODUCTION_READINESS.md`.
 
 ## [0.0.8] — protocol-scoped timeout configuration (2026-12-01)
 
