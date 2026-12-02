@@ -192,7 +192,18 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
             }
           };
           if let Err(e) = result {
-            log::error!("#{conn_nr}: HTTP connection failed: {e}");
+            if e.is_timeout() {
+              // The only Hyper connection-level timeout configured here is
+              // `header_read_timeout`: an idle keep-alive peer did not begin its
+              // next request in time, or sent an incomplete header. This is a
+              // normal connection-reaping path, not an upstream/proxy failure.
+              log::debug!(
+                "#{conn_nr}: HTTP client header read timeout after {:?}; closing connection",
+                client_header_timeout
+              );
+            } else {
+              log::error!("#{conn_nr}: HTTP connection failed: {e}");
+            }
           }
         });
       }

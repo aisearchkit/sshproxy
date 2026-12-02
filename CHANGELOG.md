@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.11] — quieter HTTP keep-alive timeout diagnostics (2026-12-02)
+
+### HTTP connection diagnostics
+- Log Hyper client-header read timeouts at debug level as normal idle-keep-alive or incomplete-header connection cleanup, rather than reporting them as HTTP connection errors. This does not change the configured timeout or connection-close behavior.
+
+### Validation
+- 136/136 application tests in debug and release; 198/198 vendored russh tests.
+- Clippy with warnings denied, formatting, dependency audit, debug/release builds, signal-shutdown tests, and the complete OpenSSH integration suite passed.
+- No configuration keys, defaults, timeout values, or proxy forwarding behavior changed.
+
 ## [0.0.10] — HTTP request-body completion and timeout correctness (2026-12-02)
 
 ### HTTP forward reliability
