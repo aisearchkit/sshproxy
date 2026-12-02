@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### SSH channel-open lifecycle
+- Supervise detached channel-open tasks. If one panics, disconnect only the owning SSH Session generation so russh tears down any possibly orphaned remote channel and pending confirmation; normal completion and cancellation do not disconnect the session.
+- Use unwind semantics in release builds so Tokio can contain a task panic and run the fail-closed supervisor instead of aborting the whole proxy process.
+- Add fault-injection tests proving panic invokes fail-closed handling exactly once, while normal completion and task cancellation do not.
+- Scope pending `direct-tcpip` open state to both the SSH Session generation and an individual open-attempt ID. A timed-out or late open on a dead generation no longer suspends the same destination on its replacement Session; timeout and answer transitions are tracked per attempt so a stale guard cannot poison a replacement or resurrect an already-answered request after a race. The aggregate pending-open capacity remains globally bounded.
+- Add regression coverage for same-destination opens across old and replacement Session generations.
+- Add an HTTP forwarding regression proving an early upstream rejection is returned while the client is still uploading a request body, and that the upstream request driver is released without forwarding the remaining body.
+- Extract the SSH client configuration and reconnect/disconnect recovery decisions into focused lifecycle helpers without changing retry timing or policy.
+
 ## [0.0.11] — quieter HTTP keep-alive timeout diagnostics (2026-12-02)
 
 ### HTTP connection diagnostics

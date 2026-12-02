@@ -236,7 +236,7 @@ mod pending_open_tests {
   fn healthy_destinations_are_never_limited() {
     let pending = Arc::new(PendingOpens::default());
     let a = dst("a.example");
-    let slots: Vec<_> = (0..20).map(|_| pending.acquire(&a).expect("allowed")).collect();
+    let slots: Vec<_> = (0..20).map(|_| pending.acquire(1, &a).expect("allowed")).collect();
     drop(slots);
     assert!(pending.state.lock().unwrap().map.is_empty());
   }
@@ -247,49 +247,130 @@ mod pending_open_tests {
     let mut slots = Vec::new();
     for index in 0..MAX_PENDING_OPEN_REQUESTS {
       let dst = dst(&format!("host-{index}.example"));
-      slots.push(pending.acquire(&dst).expect("capacity should remain available"));
+      slots.push(pending.acquire(1, &dst).expect("capacity should remain available"));
     }
     assert_eq!(pending.state.lock().unwrap().total_in_flight, MAX_PENDING_OPEN_REQUESTS);
     assert!(matches!(
-      pending.acquire(&dst("one-more.example")),
+      pending.acquire(1, &dst("one-more.example")),
       Err(ConnectError::CapacityExceeded {
         max_pending: MAX_PENDING_OPEN_REQUESTS
       })
     ));
     slots.pop();
-    assert!(pending.acquire(&dst("one-more.example")).is_ok());
+    assert!(pending.acquire(1, &dst("one-more.example")).is_ok());
   }
 
   #[test]
   fn a_timed_out_destination_gets_one_probe_at_a_time_until_the_server_answers() {
     let pending = Arc::new(PendingOpens::default());
     let a = dst("a.example");
-    let first = pending.acquire(&a).unwrap();
-    pending.mark_timed_out(&a);
-    assert_eq!(pending.acquire(&a).err(), Some(ConnectError::Suspended));
+    let first = pending.acquire(1, &a).unwrap();
+    pending.mark_timed_out(1, first.attempt_id, &a);
+    assert_eq!(pending.acquire(1, &a).err(), Some(ConnectError::Suspended));
     // Other destinations are unaffected.
-    assert!(pending.acquire(&dst("b.example")).is_ok());
-    pending.mark_answered(&a);
-    let second = pending.acquire(&a).expect("answered, so allowed again");
+    assert!(pending.acquire(1, &dst("b.example")).is_ok());
+    pending.mark_answered(1, first.attempt_id, &a);
+    let second = pending.acquire(1, &a).expect("answered, so allowed again");
     drop((first, second));
+  }
+
+  #[test]
+  fn pending_state_is_isolated_between_session_generations() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("same-destination.example");
+
+    let old_generation = pending.acquire(7, &dst).unwrap();
+    let old_wait = PendingOpenWaitGuard::new(
+      old_generation.pending.clone(),
+      7,
+      old_generation.attempt_id,
+      dst.clone(),
+    );
+    drop(old_wait); // The old caller times out, but its detached russh task still owns the slot.
+    assert_eq!(pending.acquire(7, &dst).err(), Some(ConnectError::Suspended));
+
+    // A replacement SSH session may open the same destination immediately; the old
+    // generation's unanswered request is not evidence that this new session is stuck.
+    let new_generation = pending.acquire(8, &dst).expect("new generation is independent");
+    assert_eq!(pending.in_flight_for(7, &dst), 1);
+    assert_eq!(pending.in_flight_for(8, &dst), 1);
+
+    // A late answer from the old session must not clear or otherwise mutate the new
+    // generation's state.
+    pending.mark_answered(7, old_generation.attempt_id, &dst);
+    assert_eq!(pending.in_flight_for(8, &dst), 1);
+    drop(old_generation);
+    drop(new_generation);
+    assert!(pending.state.lock().unwrap().map.is_empty());
+  }
+
+  #[test]
+  fn late_timeout_guard_cannot_resuspend_an_already_answered_attempt() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("answered-race.example");
+    let slot = pending.acquire(4, &dst).unwrap();
+    let wait = PendingOpenWaitGuard::new(
+      slot.pending.clone(),
+      slot.generation_id,
+      slot.attempt_id,
+      slot.dst.clone(),
+    );
+
+    // The server response wins the race and is recorded before the caller's timeout
+    // future is dropped. Answered is terminal; the late guard must not re-poison it.
+    pending.mark_answered(4, slot.attempt_id, &dst);
+    drop(wait);
+    assert!(pending.acquire(4, &dst).is_ok());
+    drop(slot);
+  }
+
+  #[test]
+  fn stale_timeout_guard_cannot_suspend_a_replacement_attempt() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("reused-destination.example");
+    let old_slot = pending.acquire(3, &dst).unwrap();
+    let old_guard = PendingOpenWaitGuard::new(
+      old_slot.pending.clone(),
+      old_slot.generation_id,
+      old_slot.attempt_id,
+      old_slot.dst.clone(),
+    );
+
+    // Simulate pre-enqueue cancellation/session cleanup releasing the old attempt
+    // just before the caller's timeout guard is dropped on another runtime worker.
+    drop(old_slot);
+    let replacement = pending.acquire(3, &dst).expect("old slot was released");
+    drop(old_guard);
+
+    assert_eq!(pending.in_flight_for(3, &dst), 1);
+    assert!(
+      pending.acquire(3, &dst).is_ok(),
+      "stale guard must not poison new attempt"
+    );
+    drop(replacement);
   }
 
   #[test]
   fn caller_cancellation_marks_the_outstanding_destination_as_suspended() {
     let pending = Arc::new(PendingOpens::default());
     let dst = dst("cancelled.example");
-    let slot = pending.acquire(&dst).unwrap();
-    let guard = PendingOpenWaitGuard::new(slot.pending.clone(), slot.dst.clone());
+    let slot = pending.acquire(1, &dst).unwrap();
+    let guard = PendingOpenWaitGuard::new(
+      slot.pending.clone(),
+      slot.generation_id,
+      slot.attempt_id,
+      slot.dst.clone(),
+    );
 
     // Dropping the caller's wait future is equivalent to dropping this guard.
     drop(guard);
-    assert!(matches!(pending.acquire(&dst), Err(ConnectError::Suspended)));
+    assert!(matches!(pending.acquire(1, &dst), Err(ConnectError::Suspended)));
 
     // The detached SSH open task still owns its slot and clears the block when the
     // server eventually answers, even though the original caller is gone.
-    pending.mark_answered(&dst);
+    pending.mark_answered(1, slot.attempt_id, &dst);
     drop(slot);
-    let next = pending.acquire(&dst).unwrap();
+    let next = pending.acquire(1, &dst).unwrap();
     drop(next);
   }
 
@@ -297,12 +378,17 @@ mod pending_open_tests {
   fn completed_channel_open_wait_does_not_leave_a_suspension_marker() {
     let pending = Arc::new(PendingOpens::default());
     let dst = dst("completed.example");
-    let slot = pending.acquire(&dst).unwrap();
-    let mut guard = PendingOpenWaitGuard::new(slot.pending.clone(), slot.dst.clone());
+    let slot = pending.acquire(1, &dst).unwrap();
+    let mut guard = PendingOpenWaitGuard::new(
+      slot.pending.clone(),
+      slot.generation_id,
+      slot.attempt_id,
+      slot.dst.clone(),
+    );
     guard.complete();
     drop(guard);
 
-    let concurrent = pending.acquire(&dst).unwrap();
+    let concurrent = pending.acquire(1, &dst).unwrap();
     drop(concurrent);
     drop(slot);
   }
@@ -311,31 +397,32 @@ mod pending_open_tests {
   fn one_late_answer_does_not_unblock_other_timed_out_opens() {
     let pending = Arc::new(PendingOpens::default());
     let a = dst("a.example");
-    let first = pending.acquire(&a).unwrap();
-    let second = pending.acquire(&a).unwrap();
+    let first = pending.acquire(1, &a).unwrap();
+    let second = pending.acquire(1, &a).unwrap();
 
-    pending.mark_timed_out(&a);
-    assert_eq!(pending.acquire(&a).err(), Some(ConnectError::Suspended));
+    pending.mark_timed_out(1, first.attempt_id, &a);
+    pending.mark_timed_out(1, second.attempt_id, &a);
+    assert_eq!(pending.acquire(1, &a).err(), Some(ConnectError::Suspended));
 
-    // The first remote connect completes, but the second is still outstanding.
-    pending.mark_answered(&a);
+    // The first remote connect completes, but the second timed-out attempt remains.
+    pending.mark_answered(1, first.attempt_id, &a);
     drop(first);
-    assert_eq!(pending.acquire(&a).err(), Some(ConnectError::Suspended));
+    assert_eq!(pending.acquire(1, &a).err(), Some(ConnectError::Suspended));
 
-    // Only the final outstanding open's answer releases the destination.
-    pending.mark_answered(&a);
+    // Only the final outstanding timed-out open's answer releases the destination.
+    pending.mark_answered(1, second.attempt_id, &a);
     drop(second);
-    assert!(pending.acquire(&a).is_ok());
+    assert!(pending.acquire(1, &a).is_ok());
   }
 
   #[test]
   fn an_unanswered_request_that_ends_without_an_answer_frees_the_destination() {
     let pending = Arc::new(PendingOpens::default());
     let a = dst("a.example");
-    let slot = pending.acquire(&a).unwrap();
-    pending.mark_timed_out(&a);
+    let slot = pending.acquire(1, &a).unwrap();
+    pending.mark_timed_out(1, slot.attempt_id, &a);
     drop(slot); // e.g. the SSH session died: nothing is pending any more
-    assert!(pending.acquire(&a).is_ok());
+    assert!(pending.acquire(1, &a).is_ok());
   }
 }
 

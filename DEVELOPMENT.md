@@ -62,8 +62,8 @@ The ordinary Handle queue and inbound channel-data queue are distinct. Channel w
 | `src/connector.rs` | SSH-independent `Connector` contract, phase-specific `ConnectTimeouts`, typed errors |
 | `src/ssh_connector.rs` | SSH connector orchestration and destination admission |
 | `src/ssh_connector/session.rs` | SSH Session generation, authentication, jump-host setup and reconnect lifecycle |
-| `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, and ChannelConn I/O/close semantics |
-| `src/ssh_connector/pending.rs` | Bounded pending opens, destination poison/cooldown and recovery probes |
+| `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, cancellation boundary, late-channel cleanup, panic supervision, and ChannelConn I/O/close semantics |
+| `src/ssh_connector/pending.rs` | Globally bounded pending opens scoped by SSH Session generation and per-attempt lifecycle, destination poison/cooldown and recovery probes |
 | `src/proxy_http.rs` | HTTP listener, request dispatch, CONNECT upgrade and shared HTTP helpers |
 | `src/proxy_http/forward.rs`, `body_progress.rs` | Plain HTTP upstream forwarding, request flush tracking and upstream-task cancellation ownership |
 | `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel |
@@ -151,6 +151,14 @@ repeats three active-tunnel sshd restart cycles with FD checks, and kills/restar
 while 16 end-to-end tunnels are active. It also retains direct authentication, host-key pin,
 1024/2048 tunnel load, two-hop forwarding, mismatch and invalid-key coverage. The TLS script is
 `scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
+
+Detached SSH channel-open tasks are supervised. A task panic is treated as an uncertain
+protocol state: the owning SSH Session is disconnected so russh can tear down pending
+channel confirmations and any remote channel that may already have been created. A normal
+caller timeout does not abort an already-enqueued open task, and ordinary task completion
+or cancellation does not trigger a Session disconnect. Release builds must retain Rust
+unwind semantics for Tokio task-level panic isolation to work; do not change the release
+panic strategy to `abort` without replacing this containment guarantee.
 
 SSH channel-open diagnostics correlate each request by a process-wide `trace=<id>` shared
 with its HTTP/SOCKS5 lifecycle and a separate SSH channel-open sequence number. Logs distinguish

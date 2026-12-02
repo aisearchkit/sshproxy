@@ -573,6 +573,117 @@ mod connect_e2e_tests {
   }
 
   #[tokio::test]
+  async fn early_upstream_response_is_forwarded_while_client_body_is_still_uploading() {
+    let (proxy_stream, mut upstream) = tokio::io::duplex(64);
+    let connector = Arc::new(TestConnector::connected(proxy_stream));
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(serve_requests(
+      listener,
+      Config {
+        connect_timeouts: ConnectTimeouts {
+          session_ready: Duration::from_secs(1),
+          channel_open: Duration::from_secs(1),
+          total: Duration::from_secs(3),
+        },
+        client_header_timeout: Duration::from_secs(1),
+        request_send_timeout: Duration::from_secs(2),
+        response_header_timeout: Duration::from_secs(2),
+        buffer_size: 1024,
+        connection_limit: Arc::new(Semaphore::new(4)),
+      },
+      connector,
+      Metrics::new(),
+      Arc::new(ConnectReporter::new(Duration::ZERO)),
+      shutdown_rx,
+    ));
+
+    let upstream_task = tokio::spawn(async move {
+      let mut request_headers = Vec::new();
+      let mut byte = [0u8; 1];
+      loop {
+        tokio::time::timeout(Duration::from_secs(2), upstream.read_exact(&mut byte))
+          .await
+          .expect("upstream request headers should arrive")
+          .unwrap();
+        request_headers.push(byte[0]);
+        assert!(request_headers.len() <= 16 * 1024, "request headers too large");
+        if request_headers.ends_with(b"\r\n\r\n") {
+          break;
+        }
+      }
+      let headers = String::from_utf8_lossy(&request_headers).to_ascii_lowercase();
+      assert!(headers.contains("content-length: 1073741824"));
+
+      // Observe the beginning of the upload, then reject without consuming the
+      // declared body. This proves the response races an in-progress upload rather
+      // than winning before the client starts sending any body bytes.
+      let mut first_body_byte = [0u8; 1];
+      tokio::time::timeout(Duration::from_secs(2), upstream.read_exact(&mut first_body_byte))
+        .await
+        .expect("the client should begin uploading before the upstream responds")
+        .unwrap();
+      assert_eq!(first_body_byte, [b'U']);
+      upstream
+        .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+      let mut trailing = Vec::new();
+      tokio::time::timeout(Duration::from_secs(2), upstream.read_to_end(&mut trailing))
+        .await
+        .expect("early response completion must release the upstream driver")
+        .unwrap();
+      trailing
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+      .write_all(
+        b"POST http://upstream.test/upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 1073741824\r\n\r\n",
+      )
+      .await
+      .unwrap();
+
+    let (mut client_read, mut upload) = client.into_split();
+    let uploaded_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upload_counter = uploaded_bytes.clone();
+    let upload_task = tokio::spawn(async move {
+      let chunk = [b'U'; 16 * 1024];
+      for _ in 0..65_536 {
+        if upload.write_all(&chunk).await.is_err() {
+          break;
+        }
+        upload_counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+      }
+    });
+
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), client_read.read_to_end(&mut response))
+      .await
+      .expect("the early upstream response should reach the client")
+      .unwrap();
+    assert!(
+      response.starts_with(b"HTTP/1.1 413"),
+      "{}",
+      String::from_utf8_lossy(&response)
+    );
+    assert!(
+      uploaded_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0
+        && uploaded_bytes.load(std::sync::atomic::Ordering::Relaxed) < 1024 * 1024 * 1024,
+      "the upstream response must arrive before the declared client upload completes"
+    );
+    upload_task.abort();
+    let _ = upload_task.await;
+    let trailing = upstream_task.await.unwrap();
+    assert!(
+      trailing.len() < 16 * 1024 * 1024,
+      "upstream must not receive the full rejected body"
+    );
+    stop_proxy(shutdown_tx, server).await;
+  }
+
+  #[tokio::test]
   async fn response_timeout_cleans_up_upstream_and_client_keep_alive_can_continue() {
     let (proxy_stream, mut upstream) = tokio::io::duplex(64);
     let connector = Arc::new(TestConnector::connected(proxy_stream));

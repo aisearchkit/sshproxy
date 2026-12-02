@@ -102,8 +102,9 @@ codegen-units = 1
 # Remove debug symbols from binary
 strip = true
 
-# Abort on panic to reduce binary size
-panic = "abort"
+# Keep unwind semantics so Tokio can isolate task panics and the SSH open-task
+# supervisor can fail closed by disconnecting the affected session.
+panic = "unwind"
 
 # Disable incremental compilation for release builds
 incremental = false

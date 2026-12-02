@@ -8,7 +8,7 @@ This file is the repository-wide source of truth for automated coding agents and
 - Do not conflate destination failures (`Rejected`, `Blocked`, `OpenTimeout`) with SSH transport/session failures (`NoSession`, `SessionLost`). Do not reconnect the SSH session merely because one destination failed.
 - A tunnel is a byte stream: do not parse, rewrite, retry, or replay payload bytes after a CONNECT/SOCKS5 tunnel is established.
 - Preserve full-duplex transfer and independent half-close propagation. Bound waits for connection setup, protocol negotiation, and channel close.
-- Keep resource accounting correct on success, failure, cancellation, and early client disconnect. Permits, guards, and spawned tasks must not leak.
+- Keep resource accounting correct on success, failure, cancellation, and early client disconnect. Permits, guards, and spawned tasks must not leak. Detached SSH channel-open tasks must remain supervised; a panic after uncertain protocol enqueue must fail closed by disconnecting only that Session generation.
 - Bound attacker-controlled or remote-controlled state and concurrency. Validate configuration at the boundary; reject malformed or unknown configuration rather than silently guessing.
 - Never commit credentials, tokens, private keys, production endpoints, internal hostnames, or user data. Do not print secret values in logs or tool output.
 
