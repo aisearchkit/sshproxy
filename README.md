@@ -33,8 +33,8 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 - SSH server host-key verification is required for both the target and an optional jump host.
 - Proxy and metrics listeners bind to loopback by default. Binding any unauthenticated listener to a non-loopback address is rejected unless `proxy.allow_unauthenticated_remote: true` is explicitly set. There is no built-in client authentication; only enable remote binding behind a restrictive firewall or private network.
 - HTTP/SOCKS5 share a bounded concurrency limit (default 1024). Buffer memory is bounded to 512 MiB based on the configured connection limit and per-direction copy buffer.
-- HTTP request headers have a 30-second read deadline and a 64 KiB size limit.
-- Plain HTTP forwarding has independent 10-second upstream-handshake and response-header deadlines, plus a 60-second request-body forwarding deadline; SOCKS5 negotiation and SSH channel opening each default to 10 seconds. These are separately configurable by protocol and phase.
+- HTTP request headers have a 30-second client-read deadline and a 64 KiB size limit; forwarding the complete request (headers and body) has a 60-second send deadline, followed by a separate 10-second upstream response-header deadline. There is no upstream-handshake timer because Hyper's HTTP/1 handshake is local setup, not network I/O.
+- SOCKS5 negotiation defaults to 10 seconds. SSH tunnel establishment has separate 10-second Session-readiness and Channel-open phase limits, under a 30-second total setup deadline. All stages are independently configurable.
 - SIGINT/SIGTERM stop listeners and drain active connections for up to 30 seconds before forced shutdown.
 - SSH keepalives detect silent dead links; reconnect backoff prevents rapid reconnect storms.
 

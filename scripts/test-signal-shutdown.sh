@@ -78,8 +78,8 @@ CONFIG
     return 1
   fi
 
-  # Hold one accepted HTTP client open across the signal, then close it to let the
-  # server finish draining its active connection task.
+  # Hold one accepted HTTP client open across the signal. The server must close
+  # this idle keep-alive connection itself; the test must not help shutdown along.
   exec 3<>"/dev/tcp/127.0.0.1/${http_port}"
   client_fd_open=1
   for _ in $(seq 1 100); do
@@ -91,9 +91,44 @@ CONFIG
     echo "HTTP client was not accepted" >&2
     return 1
   }
+  printf 'CONNECT https://invalid.test/ HTTP/1.1\r\nHost: invalid.test\r\n\r\n' >&3
+  local status_line header_line headers_complete=0
+  IFS= read -r -t 2 -u 3 status_line || {
+    cat "$log" >&2
+    echo "HTTP keep-alive client did not receive its test response" >&2
+    return 1
+  }
+  [[ "$status_line" == HTTP/1.1\ 400* ]] || {
+    cat "$log" >&2
+    echo "unexpected HTTP keep-alive test response: $status_line" >&2
+    return 1
+  }
+  while IFS= read -r -t 2 -u 3 header_line; do
+    if [[ -z "$header_line" || "$header_line" == $'\r' ]]; then headers_complete=1; break; fi
+  done
+  if (( ! headers_complete )); then
+    cat "$log" >&2
+    echo "HTTP keep-alive test response headers were incomplete" >&2
+    return 1
+  fi
 
   kill -s "$signal" "$child_pid"
-  sleep 0.1
+  local exited=0 state
+  for _ in $(seq 1 100); do
+    state="$(ps -o stat= -p "$child_pid" 2>/dev/null | tr -d ' ' || true)"
+    if [[ -z "$state" || "$state" == Z* ]]; then exited=1; break; fi
+    sleep 0.05
+  done
+  if (( ! exited )); then
+    cat "$log" >&2
+    echo "sshproxy did not close an idle keep-alive connection after SIG${signal}" >&2
+    return 1
+  fi
+  timeout 1s cat <&3 >/dev/null || {
+    cat "$log" >&2
+    echo "idle HTTP client did not observe EOF after SIG${signal}" >&2
+    return 1
+  }
   exec 3>&- 3<&-
   client_fd_open=0
 

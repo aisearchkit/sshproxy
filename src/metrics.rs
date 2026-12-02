@@ -14,16 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use http_body_util::Full;
-use hyper::body::Bytes;
-use hyper::server::conn::http1::Builder;
-use hyper::service::service_fn;
-use hyper::{Request, Response, body};
-use hyper_util::rt::tokio::TokioIo;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinSet;
 
 const ORD: Ordering = Ordering::Relaxed;
 
@@ -72,6 +63,9 @@ pub struct Snapshot {
   pub uptime: Duration,
 }
 
+mod server;
+pub use server::serve;
+
 pub struct Metrics {
   process_start: Instant,
   socks5_active: AtomicI64,
@@ -103,6 +97,8 @@ pub struct Metrics {
   ssh_channel_open_rejected_total: AtomicU64,
   ssh_channel_open_errors_total: AtomicU64,
   ssh_channel_open_timeouts_total: AtomicU64,
+  ssh_session_ready_timeouts_total: AtomicU64,
+  ssh_tunnel_setup_timeouts_total: AtomicU64,
   ssh_channel_open_late_responses_total: AtomicU64,
   ssh_channel_open_duration_count: AtomicU64,
   ssh_channel_open_duration_sum_nanos: AtomicU64,
@@ -142,6 +138,8 @@ impl Metrics {
       ssh_channel_open_rejected_total: AtomicU64::new(0),
       ssh_channel_open_errors_total: AtomicU64::new(0),
       ssh_channel_open_timeouts_total: AtomicU64::new(0),
+      ssh_session_ready_timeouts_total: AtomicU64::new(0),
+      ssh_tunnel_setup_timeouts_total: AtomicU64::new(0),
       ssh_channel_open_late_responses_total: AtomicU64::new(0),
       ssh_channel_open_duration_count: AtomicU64::new(0),
       ssh_channel_open_duration_sum_nanos: AtomicU64::new(0),
@@ -207,6 +205,14 @@ impl Metrics {
 
   pub fn record_ssh_channel_open_timed_out(&self) {
     self.ssh_channel_open_timeouts_total.fetch_add(1, ORD);
+  }
+
+  pub fn record_ssh_session_ready_timeout(&self) {
+    self.ssh_session_ready_timeouts_total.fetch_add(1, ORD);
+  }
+
+  pub fn record_ssh_tunnel_setup_timeout(&self) {
+    self.ssh_tunnel_setup_timeouts_total.fetch_add(1, ORD);
   }
 
   pub fn record_ssh_channel_open_late_response(&self) {
@@ -396,9 +402,23 @@ impl Metrics {
     write_metric(
       &mut out,
       "sshproxy_ssh_channel_open_timeouts_total",
-      "Total proxy-side SSH channel-open waits that exceeded proxy.connect_timeout.",
+      "Total SSH channel-open waits that exceeded proxy.channel_open_timeout.",
       "counter",
       self.ssh_channel_open_timeouts_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_session_ready_timeouts_total",
+      "Total destination requests that timed out waiting for an active SSH Session.",
+      "counter",
+      self.ssh_session_ready_timeouts_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_tunnel_setup_timeouts_total",
+      "Total destination tunnel-establishment operations that exceeded the overall setup deadline.",
+      "counter",
+      self.ssh_tunnel_setup_timeouts_total.load(ORD).to_string(),
     );
     write_metric(
       &mut out,
@@ -504,229 +524,6 @@ pub fn process_resident_memory_bytes() -> Option<u64> {
   sys.process(pid).map(|p| p.memory())
 }
 
-pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>, mut shutdown: watch::Receiver<bool>) {
-  let connection_limit = Arc::new(Semaphore::new(32));
-  let mut accept_backoff = Duration::from_millis(10);
-  let mut tasks = JoinSet::new();
-  loop {
-    let accepted = tokio::select! {
-      biased;
-      changed = shutdown.changed() => {
-        if changed.is_err() || *shutdown.borrow() { break; }
-        continue;
-      }
-      Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-        if let Err(error) = result { log::error!("metrics connection task failed: {error}"); }
-        continue;
-      }
-      result = listener.accept() => result,
-    };
-    match accepted {
-      Ok((stream, src)) => {
-        accept_backoff = Duration::from_millis(10);
-        let permit = tokio::select! {
-          biased;
-          changed = shutdown.changed() => {
-            let _ = changed;
-            drop(stream);
-            break;
-          }
-          permit = connection_limit.clone().acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => { drop(stream); break; }
-          }
-        };
-        log::debug!("metrics: accepted connection from {src}");
-        let metrics = metrics.clone();
-        tasks.spawn(async move {
-          let _permit = permit;
-          let service = service_fn(move |req: Request<body::Incoming>| {
-            let metrics = metrics.clone();
-            async move {
-              let response = match (req.method(), req.uri().path()) {
-                (&hyper::Method::GET, "/healthz") => Response::builder()
-                  .status(hyper::StatusCode::OK)
-                  .header("Content-Type", "text/plain; charset=utf-8")
-                  .body(Full::new(Bytes::from_static(b"ok\n")))
-                  .unwrap(),
-                (&hyper::Method::GET, "/readyz") => {
-                  if metrics.snapshot().ssh_up {
-                    Response::builder()
-                      .status(hyper::StatusCode::OK)
-                      .header("Content-Type", "text/plain; charset=utf-8")
-                      .body(Full::new(Bytes::from_static(b"ready\n")))
-                      .unwrap()
-                  } else {
-                    Response::builder()
-                      .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
-                      .header("Content-Type", "text/plain; charset=utf-8")
-                      .body(Full::new(Bytes::from_static(b"SSH session unavailable\n")))
-                      .unwrap()
-                  }
-                }
-                (&hyper::Method::GET, "/metrics") => Response::builder()
-                  .status(hyper::StatusCode::OK)
-                  .header("Content-Type", "text/plain; version=0.0.4")
-                  .body(Full::new(Bytes::from(metrics.render())))
-                  .unwrap(),
-                (&hyper::Method::GET, _) => Response::builder()
-                  .status(hyper::StatusCode::NOT_FOUND)
-                  .body(Full::new(Bytes::from_static(b"not found\n")))
-                  .unwrap(),
-                _ => Response::builder()
-                  .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
-                  .header("Allow", "GET")
-                  .body(Full::new(Bytes::from_static(b"method not allowed\n")))
-                  .unwrap(),
-              };
-              Ok::<_, hyper::Error>(response)
-            }
-          });
-          let mut builder = Builder::new();
-          builder
-            .timer(hyper_util::rt::TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(10))
-            .max_headers(50)
-            .max_header_size(16 * 1024);
-          if let Err(e) = builder.serve_connection(TokioIo::new(stream), service).await {
-            log::debug!("metrics: failed to serve connection: {e}");
-          }
-        });
-      }
-      Err(e) => {
-        log::error!(
-          "metrics: failed to accept incoming connection: {e}; retrying in {}ms",
-          accept_backoff.as_millis()
-        );
-        tokio::select! {
-          _ = shutdown.changed() => break,
-          _ = tokio::time::sleep(accept_backoff) => {},
-        }
-        accept_backoff = accept_backoff.saturating_mul(2).min(Duration::from_secs(1));
-      }
-    }
-  }
-  // Stop accepting immediately; existing connection tasks are drained below.
-  drop(listener);
-  while let Some(result) = tasks.join_next().await {
-    if let Err(error) = result {
-      log::error!("metrics connection task failed during shutdown: {error}");
-    }
-  }
-}
-
 #[cfg(test)]
-mod endpoint_tests {
-  use super::*;
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::sync::watch;
-
-  async fn start_metrics_server(
-    metrics: Arc<Metrics>,
-  ) -> (std::net::SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let server = tokio::spawn(serve(listener, metrics, shutdown_rx));
-    (addr, shutdown_tx, server)
-  }
-
-  async fn get(addr: std::net::SocketAddr, path: &str) -> String {
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream
-      .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
-      .await
-      .unwrap();
-    let mut response = String::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
-      .await
-      .expect("metrics endpoint should respond")
-      .unwrap();
-    response
-  }
-
-  async fn stop(shutdown: watch::Sender<bool>, server: tokio::task::JoinHandle<()>) {
-    shutdown.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), server)
-      .await
-      .expect("metrics endpoint should stop")
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn health_is_live_while_readiness_tracks_the_ssh_session() {
-    let metrics = Metrics::new();
-    let (addr, shutdown, server) = start_metrics_server(metrics.clone()).await;
-
-    let health = get(addr, "/healthz").await;
-    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.ends_with("ok\n"), "{health}");
-
-    let not_ready = get(addr, "/readyz").await;
-    assert!(not_ready.starts_with("HTTP/1.1 503"), "{not_ready}");
-    assert!(not_ready.ends_with("SSH session unavailable\n"), "{not_ready}");
-
-    metrics.record_ssh_established();
-    let ready = get(addr, "/readyz").await;
-    assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
-    assert!(ready.ends_with("ready\n"), "{ready}");
-
-    stop(shutdown, server).await;
-  }
-
-  #[tokio::test]
-  async fn channel_open_metrics_distinguish_timeout_from_late_server_response() {
-    let metrics = Metrics::new();
-    metrics.record_ssh_channel_open_started();
-    metrics.record_ssh_channel_open_timed_out();
-    metrics.record_ssh_channel_open_late_response();
-    metrics.record_ssh_channel_open_finished(Duration::from_millis(200), ChannelOpenOutcome::Confirmed);
-    let (addr, shutdown, server) = start_metrics_server(metrics).await;
-
-    let response = get(addr, "/metrics").await;
-    assert!(response.contains("sshproxy_ssh_channel_open_in_flight 0"), "{response}");
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_started_total 1"),
-      "{response}"
-    );
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_confirmed_total 1"),
-      "{response}"
-    );
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_timeouts_total 1"),
-      "{response}"
-    );
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_late_responses_total 1"),
-      "{response}"
-    );
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_duration_seconds_bucket{le=\"0.25\"} 1"),
-      "{response}"
-    );
-    assert!(
-      response.contains("sshproxy_ssh_channel_open_duration_seconds_count 1"),
-      "{response}"
-    );
-
-    stop(shutdown, server).await;
-  }
-
-  #[tokio::test]
-  async fn metrics_path_exports_prometheus_text_and_unknown_paths_are_not_found() {
-    let metrics = Metrics::new();
-    metrics.record_ssh_connect_failed(3);
-    let (addr, shutdown, server) = start_metrics_server(metrics).await;
-
-    let response = get(addr, "/metrics").await;
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("sshproxy_ssh_connect_failures 3"), "{response}");
-    assert!(response.contains("sshproxy_ssh_sessions_total 0"), "{response}");
-
-    let missing = get(addr, "/unknown").await;
-    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
-
-    stop(shutdown, server).await;
-  }
-}
+#[path = "metrics/tests.rs"]
+mod tests;

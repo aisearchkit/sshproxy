@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::Error as DeError};
 
-use crate::{deserializers::FromStrVisitor, inet_addr::InetAddrOptPort};
+use crate::{connector::ConnectTimeouts, deserializers::FromStrVisitor, inet_addr::InetAddrOptPort};
 
 struct ConfigDuration {
   value: Duration,
@@ -40,42 +40,6 @@ impl FromStr for ConfigDuration {
     Ok(ConfigDuration {
       value: Duration::from_millis(millis),
     })
-  }
-}
-
-#[cfg(test)]
-mod config_duration_tests {
-  use super::*;
-
-  #[test]
-  fn parse_config_duration() {
-    let result = ConfigDuration::from_str("10s").map(|value| value.value);
-    assert_eq!(result, Ok(Duration::from_secs(10)))
-  }
-
-  /// Regression test: `SshKeepaliveConfig.interval` (and friends) are plain
-  /// `Duration` fields deserialized via `deserialize_duration`, not `ConfigDuration`
-  /// directly -- this broke in practice ("expected mapping start") before
-  /// `deserialize_with` was wired up, because bare `Duration` has no human-friendly
-  /// `Deserialize` impl of its own.
-  #[test]
-  fn keepalive_interval_accepts_duration_string() {
-    let yaml = "interval: 37s\nthreshold: 3\n";
-    let config: SshKeepaliveConfig = serde_saphyr::from_reader(yaml.as_bytes()).unwrap();
-    assert_eq!(config.interval, Duration::from_secs(37));
-    assert_eq!(config.threshold, 3);
-  }
-  #[test]
-  fn keepalive_rejects_disabled_or_excessive_values() {
-    for yaml in [
-      "interval: 0s\nthreshold: 3\n",
-      "interval: 6m\nthreshold: 3\n",
-      "interval: 5s\nthreshold: 0\n",
-      "interval: 5s\nthreshold: 11\n",
-    ] {
-      let config: Result<SshKeepaliveConfig, _> = serde_saphyr::from_reader(yaml.as_bytes());
-      assert!(config.is_err(), "accepted invalid keepalive config: {yaml}");
-    }
   }
 }
 
@@ -108,17 +72,6 @@ impl FromStr for ConfigBytes {
     let number = usize::from_str(&s[..len - suffix_len]).map_err(|e| e.to_string())?;
     let result = number.checked_mul(bytes_in_unit).ok_or("Value overflow".to_owned())?;
     Ok(ConfigBytes { value: result })
-  }
-}
-
-#[cfg(test)]
-mod config_bytes_tests {
-  use super::*;
-
-  #[test]
-  fn parse_config_bytes() {
-    let result = ConfigBytes::from_str("8K").map(|value| value.value);
-    assert_eq!(result, Ok(8192))
   }
 }
 
@@ -197,161 +150,13 @@ fn deserialize_ssh_packet_size<'de, D: Deserializer<'de>>(deserializer: D) -> Re
   }
 }
 
-#[cfg(test)]
-mod ssh_tuning_tests {
-  use super::*;
-
-  #[test]
-  fn window_size_parses_and_enforces_bounds() {
-    let ok: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nwindow_size: 8M\n".as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(ok.window_size, Some(8 * 1024 * 1024));
-
-    let too_big: Result<SshConfig, _> = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nwindow_size: 512M\n".as_bytes(),
-    );
-    assert!(too_big.is_err());
-  }
-
-  #[test]
-  fn remote_proxy_binding_is_disabled_by_default_and_explicit_when_enabled() {
-    let safe: ProxyConfig = serde_saphyr::from_reader("http:\n  listen: 127.0.0.1:2080\n".as_bytes()).unwrap();
-    assert!(!safe.allow_unauthenticated_remote);
-
-    let enabled: ProxyConfig = serde_saphyr::from_reader("allow_unauthenticated_remote: true\n".as_bytes()).unwrap();
-    assert!(enabled.allow_unauthenticated_remote);
-  }
-
-  #[test]
-  fn reconnect_backoff_rejects_invalid_bounds_and_non_finite_factors() {
-    for yaml in [
-      "min_delay: 0s\nmax_delay: 10s\nfactor: 2.0\n",
-      "min_delay: 10s\nmax_delay: 1s\nfactor: 2.0\n",
-      "min_delay: 1s\nmax_delay: 16m\nfactor: 2.0\n",
-      "min_delay: 1s\nmax_delay: 10s\nfactor: .nan\n",
-    ] {
-      let config: Result<SshBackoffConfig, _> = serde_saphyr::from_reader(yaml.as_bytes());
-      assert!(config.is_err(), "accepted invalid backoff config: {yaml}");
-    }
-  }
-
-  #[test]
-  fn unknown_configuration_keys_are_rejected() {
-    let config: Result<ProxyConfig, _> = serde_saphyr::from_reader("max_connection: 10\n".as_bytes());
-    assert!(config.is_err());
-  }
-
-  #[test]
-  fn max_connections_has_safe_bounds() {
-    let valid: ProxyConfig = serde_saphyr::from_reader("max_connections: 2048\n".as_bytes()).unwrap();
-    assert_eq!(valid.max_connections, Some(2048));
-
-    let zero: Result<ProxyConfig, _> = serde_saphyr::from_reader("max_connections: 0\n".as_bytes());
-    assert!(zero.is_err());
-    let excessive: Result<ProxyConfig, _> = serde_saphyr::from_reader("max_connections: 65537\n".as_bytes());
-    assert!(excessive.is_err());
-  }
-
-  #[test]
-  fn max_packet_size_rejects_below_protocol_minimum() {
-    let too_small: Result<SshConfig, _> = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nmax_packet_size: 1K\n".as_bytes(),
-    );
-    assert!(too_small.is_err());
-  }
-
-  #[test]
-  fn ciphers_and_kex_default_to_none_when_omitted() {
-    let config: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\n".as_bytes(),
-    )
-    .unwrap();
-    assert!(config.ciphers.is_none());
-    assert!(config.kex.is_none());
-    assert!(!config.compression);
-  }
-
-  #[test]
-  fn ciphers_list_parses_in_order() {
-    let config: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nciphers: [a, b, c]\n".as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-      config.ciphers,
-      Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
-    );
-  }
-
-  #[test]
-  fn jump_is_optional_and_its_user_and_key_default_to_none() {
-    let none: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\n".as_bytes(),
-    )
-    .unwrap();
-    assert!(none.jump.is_none());
-
-    let config: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\njump:\n  server: jump.example.net\n  server_public_key_file: /jp\n".as_bytes(),
-    )
-    .unwrap();
-    let jump = config.jump.unwrap();
-    assert!(jump.user.is_none());
-    assert!(jump.identity_file.is_none());
-    assert_eq!(jump.server_public_key_file, PathBuf::from("/jp"));
-    assert_eq!(
-      jump.server_addr.with_default_port(22).to_string(),
-      "jump.example.net:22"
-    );
-  }
-
-  #[test]
-  fn optional_jump_identity_path_rejects_empty_string() {
-    let config: Result<SshConfig, _> = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\njump:\n  server: jump.example.net\n  server_public_key_file: /jp\n  identity_file: ''\n".as_bytes(),
-    );
-    assert!(config.is_err());
-  }
-
-  #[test]
-  fn jump_host_requires_its_own_host_key_pin() {
-    let missing: Result<SshConfig, _> = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\njump:\n  server: jump.example.net\n"
-        .as_bytes(),
-    );
-    assert!(missing.is_err());
-  }
-
-  #[test]
-  fn rejects_ssh_config_without_host_key_pin() {
-    let missing: Result<SshConfig, _> =
-      serde_saphyr::from_reader("user: u\nidentity_file: /k\nserver: ssh.example.com\n".as_bytes());
-    assert!(missing.is_err());
-  }
-
-  #[test]
-  fn jump_accepts_its_own_user_key_and_port() {
-    let config: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\njump:\n  user: j\n  identity_file: /jk\n  server: jump.example.net:2222\n  server_public_key_file: /jp\n"
-        .as_bytes(),
-    )
-    .unwrap();
-    let jump = config.jump.unwrap();
-    assert_eq!(jump.user.as_deref(), Some("j"));
-    assert_eq!(jump.identity_file, Some(PathBuf::from("/jk")));
-    assert_eq!(jump.server_public_key_file, PathBuf::from("/jp"));
-    assert_eq!(
-      jump.server_addr.with_default_port(22).to_string(),
-      "jump.example.net:2222"
-    );
-  }
-}
-
+pub const DEFAULT_PROXY_BUFFER_SIZE: usize = 32 * 1024;
+pub const DEFAULT_PROXY_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_SSH_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_HTTP_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_HTTP_CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_HTTP_REQUEST_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -361,9 +166,9 @@ pub struct HttpProxyConfig {
   #[serde(rename = "listen")]
   pub listen_addr: SocketAddr,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub upstream_handshake_timeout: Option<Duration>,
+  pub client_header_timeout: Option<Duration>,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub request_body_timeout: Option<Duration>,
+  pub request_send_timeout: Option<Duration>,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
   pub response_header_timeout: Option<Duration>,
 }
@@ -384,13 +189,43 @@ pub struct MetricsConfig {
   pub listen_addr: SocketAddr,
 }
 
+#[derive(Clone, Copy)]
+pub struct ResolvedHttpProxyConfig {
+  pub listen_addr: SocketAddr,
+  pub client_header_timeout: Duration,
+  pub request_send_timeout: Duration,
+  pub response_header_timeout: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub struct ResolvedSocks5ProxyConfig {
+  pub listen_addr: SocketAddr,
+  pub negotiation_timeout: Duration,
+}
+
+/// Fully resolved proxy settings. YAML deserialization deliberately preserves optional
+/// values; defaults are applied exactly once here before any listener is created.
+#[derive(Clone, Copy)]
+pub struct ResolvedProxyConfig {
+  pub http: Option<ResolvedHttpProxyConfig>,
+  pub socks5: Option<ResolvedSocks5ProxyConfig>,
+  pub connect_timeouts: ConnectTimeouts,
+  pub buffer_size: usize,
+  pub max_connections: usize,
+  pub allow_unauthenticated_remote: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
   pub http: Option<HttpProxyConfig>,
   pub socks5: Option<Socks5ProxyConfig>,
   #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
-  pub connect_timeout: Option<Duration>,
+  pub session_ready_timeout: Option<Duration>,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub channel_open_timeout: Option<Duration>,
+  #[serde(default, deserialize_with = "deserialize_proxy_timeout")]
+  pub tunnel_setup_timeout: Option<Duration>,
   #[serde(default, deserialize_with = "deserialize_proxy_buffer_size")]
   pub buffer_size: Option<usize>,
   /// Maximum simultaneous client connections across HTTP and SOCKS5 listeners.
@@ -403,52 +238,30 @@ pub struct ProxyConfig {
   pub allow_unauthenticated_remote: bool,
 }
 
-#[cfg(test)]
-mod proxy_timeout_tests {
-  use super::*;
-
-  #[test]
-  fn protocol_timeouts_are_independently_configurable() {
-    let config: ProxyConfig = serde_saphyr::from_reader(
-      "http:\n    listen: 127.0.0.1:2080\n    upstream_handshake_timeout: 7s\n    request_body_timeout: 60s\n    response_header_timeout: 15s\nsocks5:\n  listen: 127.0.0.1:3080\n  negotiation_timeout: 8s\n".as_bytes(),
-    )
-    .unwrap();
-    let http = config.http.unwrap();
-    let socks5 = config.socks5.unwrap();
-    assert_eq!(http.upstream_handshake_timeout, Some(Duration::from_secs(7)));
-    assert_eq!(http.request_body_timeout, Some(Duration::from_secs(60)));
-    assert_eq!(http.response_header_timeout, Some(Duration::from_secs(15)));
-    assert_eq!(socks5.negotiation_timeout, Some(Duration::from_secs(8)));
-  }
-
-  #[test]
-  fn removed_legacy_timeout_keys_are_rejected() {
-    for key in ["request_timeout", "http_request_body_timeout", "http_response_timeout"] {
-      let yaml = format!("{key}: 10s\n");
-      let config: Result<ProxyConfig, _> = serde_saphyr::from_reader(yaml.as_bytes());
-      assert!(
-        config.is_err(),
-        "removed legacy key {key} must not be silently accepted"
-      );
+impl ProxyConfig {
+  pub fn resolve(self) -> ResolvedProxyConfig {
+    ResolvedProxyConfig {
+      http: self.http.map(|http| ResolvedHttpProxyConfig {
+        listen_addr: http.listen_addr,
+        client_header_timeout: http.client_header_timeout.unwrap_or(DEFAULT_HTTP_CLIENT_HEADER_TIMEOUT),
+        request_send_timeout: http.request_send_timeout.unwrap_or(DEFAULT_HTTP_REQUEST_SEND_TIMEOUT),
+        response_header_timeout: http
+          .response_header_timeout
+          .unwrap_or(DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT),
+      }),
+      socks5: self.socks5.map(|socks5| ResolvedSocks5ProxyConfig {
+        listen_addr: socks5.listen_addr,
+        negotiation_timeout: socks5.negotiation_timeout.unwrap_or(DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT),
+      }),
+      connect_timeouts: ConnectTimeouts {
+        session_ready: self.session_ready_timeout.unwrap_or(DEFAULT_SSH_SESSION_READY_TIMEOUT),
+        channel_open: self.channel_open_timeout.unwrap_or(DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT),
+        total: self.tunnel_setup_timeout.unwrap_or(DEFAULT_TUNNEL_SETUP_TIMEOUT),
+      },
+      buffer_size: self.buffer_size.unwrap_or(DEFAULT_PROXY_BUFFER_SIZE),
+      max_connections: self.max_connections.unwrap_or(DEFAULT_PROXY_MAX_CONNECTIONS),
+      allow_unauthenticated_remote: self.allow_unauthenticated_remote,
     }
-  }
-
-  #[test]
-  fn protocol_timeouts_default_independently() {
-    let config: ProxyConfig =
-      serde_saphyr::from_reader("http:\n    listen: 127.0.0.1:2080\nsocks5:\n  listen: 127.0.0.1:3080\n".as_bytes())
-        .unwrap();
-    let http = config.http.unwrap();
-    let socks5 = config.socks5.unwrap();
-    assert_eq!(http.upstream_handshake_timeout, None);
-    assert_eq!(http.request_body_timeout, None);
-    assert_eq!(http.response_header_timeout, None);
-    assert_eq!(socks5.negotiation_timeout, None);
-    assert_eq!(DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT, Duration::from_secs(10));
-    assert_eq!(DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
-    assert_eq!(DEFAULT_HTTP_REQUEST_BODY_TIMEOUT, Duration::from_secs(60));
-    assert_eq!(DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT, Duration::from_secs(10));
-    assert_eq!(DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT, Duration::from_secs(10));
   }
 }
 
@@ -510,6 +323,44 @@ struct SshKeepaliveConfigRaw {
 pub struct SshKeepaliveConfig {
   pub interval: Duration,
   pub threshold: u16,
+}
+
+pub const DEFAULT_SSH_BACKOFF_MIN_DELAY: Duration = Duration::from_secs(1);
+pub const DEFAULT_SSH_BACKOFF_MAX_DELAY: Duration = Duration::from_secs(10);
+pub const DEFAULT_SSH_BACKOFF_FACTOR: f32 = 2.0;
+pub const DEFAULT_SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+pub const DEFAULT_SSH_KEEPALIVE_THRESHOLD: u16 = 3;
+pub const DEFAULT_SSH_LOG_REPEAT_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_SSH_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+pub const DEFAULT_SSH_MAX_PACKET_SIZE: u32 = 32 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct ResolvedSshTuning {
+  pub backoff_min_delay: Duration,
+  pub backoff_max_delay: Duration,
+  pub backoff_factor: f32,
+  pub keepalive_interval: Duration,
+  pub keepalive_threshold: u16,
+  pub log_repeat_interval: Duration,
+  pub window_size: u32,
+  pub max_packet_size: u32,
+}
+
+impl SshConfig {
+  pub fn resolve_tuning(&self) -> ResolvedSshTuning {
+    let backoff = self.backoff.as_ref();
+    let keepalive = self.keepalive.as_ref();
+    ResolvedSshTuning {
+      backoff_min_delay: backoff.map_or(DEFAULT_SSH_BACKOFF_MIN_DELAY, |value| value.min_delay),
+      backoff_max_delay: backoff.map_or(DEFAULT_SSH_BACKOFF_MAX_DELAY, |value| value.max_delay),
+      backoff_factor: backoff.map_or(DEFAULT_SSH_BACKOFF_FACTOR, |value| value.factor),
+      keepalive_interval: keepalive.map_or(DEFAULT_SSH_KEEPALIVE_INTERVAL, |value| value.interval),
+      keepalive_threshold: keepalive.map_or(DEFAULT_SSH_KEEPALIVE_THRESHOLD, |value| value.threshold),
+      log_repeat_interval: self.log_repeat_interval.unwrap_or(DEFAULT_SSH_LOG_REPEAT_INTERVAL),
+      window_size: self.window_size.unwrap_or(DEFAULT_SSH_WINDOW_SIZE),
+      max_packet_size: self.max_packet_size.unwrap_or(DEFAULT_SSH_MAX_PACKET_SIZE),
+    }
+  }
 }
 
 impl<'de> Deserialize<'de> for SshKeepaliveConfig {
@@ -589,41 +440,6 @@ fn expand_path(s: &str) -> Result<PathBuf, String> {
   }
 
   Ok(PathBuf::from(result))
-}
-
-#[cfg(test)]
-mod expand_path_tests {
-  use super::*;
-
-  #[test]
-  fn expands_home_and_env_vars() {
-    unsafe {
-      std::env::set_var("SSHPROXY_TEST_HOME", "/home/example");
-    }
-    assert_eq!(expand_path("/etc/sshproxy").unwrap(), PathBuf::from("/etc/sshproxy"));
-    assert_eq!(
-      expand_path("$SSHPROXY_TEST_HOME/.ssh/id_ed25519").unwrap(),
-      PathBuf::from("/home/example/.ssh/id_ed25519")
-    );
-    assert_eq!(
-      expand_path("${SSHPROXY_TEST_HOME}/.ssh/id_ed25519").unwrap(),
-      PathBuf::from("/home/example/.ssh/id_ed25519")
-    );
-    unsafe {
-      std::env::remove_var("SSHPROXY_TEST_HOME");
-    }
-  }
-
-  #[test]
-  fn rejects_malformed_braced_variable_expansion() {
-    assert!(expand_path("${SSHPROXY_TEST_HOME/.ssh/key").is_err());
-    assert!(expand_path("${}/.ssh/key").is_err());
-  }
-
-  #[test]
-  fn rejects_unset_variable() {
-    assert!(expand_path("$SSHPROXY_DEFINITELY_UNSET_VAR/foo").is_err());
-  }
 }
 
 fn deserialize_nonempty_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -759,3 +575,7 @@ impl Config {
     Self::read_from(file)
   }
 }
+
+#[cfg(test)]
+#[path = "config/tests.rs"]
+mod tests;

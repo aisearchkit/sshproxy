@@ -33,6 +33,9 @@ jobs:
       - name: Vendored russh channel close regression
         run: cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring channels::io::rx::tests -- --nocapture
 
+      - name: Vendored russh cancellable channel-open queue admission regression
+        run: cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring client::tests::cancelled_channel_open_queue_reservation_does_not_enqueue_later -- --nocapture
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 
@@ -45,7 +48,7 @@ jobs:
       - name: Install OpenSSH server for integration tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes openssh-server iproute2 prometheus prometheus-alertmanager
+          sudo apt-get install --yes openssh-server iproute2 nftables prometheus prometheus-alertmanager
           sudo install -d -m 755 /run/sshd
 
       - name: Validate integration harness syntax

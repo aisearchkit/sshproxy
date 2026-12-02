@@ -80,6 +80,25 @@ mod session;
 #[cfg(test)]
 mod test;
 
+/// Reserve one ordinary Session-queue slot, allowing a caller to abandon the
+/// request while it is still waiting for local queue capacity. Once a permit is
+/// returned, the caller must enqueue synchronously before its next await; after that
+/// point cancellation cannot retract the SSH message from the Session queue.
+async fn reserve_with_cancellation<'a, T>(
+    sender: &'a Sender<T>,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<Option<tokio::sync::mpsc::Permit<'a, T>>, tokio::sync::mpsc::error::SendError<()>> {
+    match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = &mut *cancel => Ok(None),
+            permit = sender.reserve() => permit.map(Some),
+        },
+        None => sender.reserve().await.map(Some),
+    }
+}
+
+
 /// Actual client session's state.
 ///
 /// It is in charge of multiplexing and keeping track of various channels
@@ -901,8 +920,10 @@ impl<H: Handler> Handle<H> {
             originator_address.into(),
             originator_port,
             None,
+            None,
         )
-        .await
+        .await?
+        .ok_or(crate::Error::SendError)
     }
 
     /// Open a direct-tcpip channel with an identifier used to correlate internal
@@ -922,6 +943,32 @@ impl<H: Handler> Handle<H> {
             originator_address.into(),
             originator_port,
             Some(diagnostic_id),
+            None,
+        )
+        .await?
+        .ok_or(crate::Error::SendError)
+    }
+
+    /// Open a direct-tcpip channel with diagnostics and cancellable local queue
+    /// admission. If `cancel` resolves before a Session queue slot is reserved, no
+    /// SSH channel-open message is enqueued and `Ok(None)` is returned. After enqueue,
+    /// the method remains alive to collect the server's response.
+    pub async fn channel_open_direct_tcpip_with_diagnostics_cancellable<A: Into<String>, B: Into<String>>(
+        &self,
+        host_to_connect: A,
+        port_to_connect: u32,
+        originator_address: B,
+        originator_port: u32,
+        diagnostic_id: String,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<Option<Channel<Msg>>, crate::Error> {
+        self.channel_open_direct_tcpip_inner(
+            host_to_connect.into(),
+            port_to_connect,
+            originator_address.into(),
+            originator_port,
+            Some(diagnostic_id),
+            Some(cancel),
         )
         .await
     }
@@ -933,7 +980,8 @@ impl<H: Handler> Handle<H> {
         originator_address: String,
         originator_port: u32,
         diagnostic_id: Option<String>,
-    ) -> Result<Channel<Msg>, crate::Error> {
+        cancel: Option<oneshot::Receiver<()>>,
+    ) -> Result<Option<Channel<Msg>>, crate::Error> {
         let (sender, receiver) = channel(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
@@ -951,7 +999,13 @@ impl<H: Handler> Handle<H> {
             } else {
                 (0, 0, None)
             };
-        let permit = self.sender.reserve().await.map_err(|_| crate::Error::SendError)?;
+        let mut cancel = cancel;
+        let permit = reserve_with_cancellation(&self.sender, cancel.as_mut())
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        let Some(permit) = permit else {
+            return Ok(None);
+        };
         let send_wait = send_started.map(|started| started.elapsed());
         let queued_at = diagnostic_id.as_ref().map(|_| Instant::now());
         permit.send(Msg::ChannelOpenDirectTcpIp {
@@ -980,6 +1034,7 @@ impl<H: Handler> Handle<H> {
 
         self.wait_channel_confirmation(receiver, window_size_ref)
             .await
+            .map(Some)
     }
 
     pub async fn channel_open_direct_streamlocal<S: Into<String>>(
@@ -2253,6 +2308,41 @@ mod tests {
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
     use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
+
+    #[tokio::test]
+    async fn cancelled_channel_open_queue_reservation_does_not_enqueue_later() {
+        let (sender, mut receiver) = channel::<u8>(1);
+        sender.send(1).await.unwrap();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let sender_for_waiter = sender.clone();
+        let waiter = tokio::spawn(async move {
+            let mut cancel = cancel_rx;
+            reserve_with_cancellation(&sender_for_waiter, Some(&mut cancel))
+                .await
+                .unwrap()
+                .is_some()
+        });
+
+        tokio::task::yield_now().await;
+        // Signal cancellation before freeing queue capacity. The biased select must
+        // choose cancellation even if capacity becomes available before the waiter
+        // is scheduled again.
+        cancel_tx.send(()).unwrap();
+        assert_eq!(receiver.recv().await, Some(1));
+        assert!(!waiter.await.unwrap());
+        assert!(receiver.try_recv().is_err(), "cancelled open must not be enqueued later");
+    }
+
+    #[tokio::test]
+    async fn available_queue_capacity_still_reserves_normally() {
+        let (sender, _receiver) = channel::<u8>(1);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let permit = reserve_with_cancellation(&sender, Some(&mut cancel_rx))
+            .await
+            .unwrap()
+            .expect("available queue capacity should be reserved");
+        permit.send(7);
+    }
 
     struct TestHandler;
 

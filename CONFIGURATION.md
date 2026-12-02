@@ -28,13 +28,15 @@ Fill in a config file:
 proxy:
   http:
     listen: 127.0.0.1:2080
-    #upstream_handshake_timeout: 10s  # HTTP/1 handshake over the SSH tunnel
-    #request_body_timeout: 60s  # client request-body forwarding to upstream
-    #response_header_timeout: 10s  # wait for upstream response headers after body flush
+    #client_header_timeout: 30s  # receive a complete HTTP request header from the client
+    #request_send_timeout: 60s  # write HTTP request headers and body to upstream
+    #response_header_timeout: 10s  # wait for upstream response headers after request flush
   socks5:
     listen: 127.0.0.1:3080
     #negotiation_timeout: 10s  # SOCKS5 greeting, command parsing and reply
-  #connect_timeout: 10s  # SSH channel-open deadline, shared by HTTP and SOCKS5
+  #session_ready_timeout: 10s  # wait for a usable SSH Session (including recovery)
+  #channel_open_timeout: 10s  # wait for one SSH direct-tcpip open operation (queue + reply)
+  #tunnel_setup_timeout: 30s  # hard cap on the caller wait for all setup phases
   #buffer_size: 32K
   #max_connections: 1024  # default 1024; aggregate copy buffers are capped at 512 MiB
   #allow_unauthenticated_remote: true  # all non-loopback proxy/metrics listeners; firewall required
@@ -92,21 +94,39 @@ ssh:
 ```
 
 HTTP timeout settings are scoped under `proxy.http` because they govern distinct stages
-of plain HTTP forwarding:
+of the client-to-proxy and proxy-to-upstream request path:
 
-- `upstream_handshake_timeout` bounds the HTTP/1 handshake over the SSH tunnel (default
-  10 seconds).
-- `request_body_timeout` bounds streaming the request body from the client through the
-  upstream transport (default 60 seconds). The timer completes only after Hyper has
-  consumed the final body frame and the upstream writer's flush succeeds; uploads are
-  not buffered in memory.
+- `client_header_timeout` bounds receiving the complete HTTP request headers from the
+  client (default 30 seconds).
+- `request_send_timeout` bounds sending the complete HTTP request (headers and body)
+  from the proxy to the upstream transport (default 60 seconds). The timer completes only
+  after Hyper has consumed the request body (or observed it is empty) and the upstream
+  writer flush succeeds;
+  uploads are not buffered in memory. Hyper's HTTP/1 client handshake is local setup,
+  not a network exchange, so there is no separate upstream-handshake timeout.
 - `response_header_timeout` starts after that point and bounds waiting for upstream
   response headers (default 10 seconds). It does not limit streaming the response body.
 
 `proxy.socks5.negotiation_timeout` independently bounds SOCKS5 greeting, command parsing,
-and success/failure reply operations (default 10 seconds). `proxy.connect_timeout` bounds
-SSH channel opening for either protocol (default 10 seconds). There is no shared request
-timeout or fallback between these settings.
+and success/failure reply operations (default 10 seconds).
+
+SSH tunnel establishment has three distinct bounds, shared by HTTP and SOCKS5:
+
+- `proxy.session_ready_timeout` bounds each wait for an active SSH Session, including
+  waiting for a replacement after a Session is lost (default 10 seconds).
+- `proxy.channel_open_timeout` bounds the caller's wait for one SSH `direct-tcpip`
+  channel-open operation after a live Session is selected (default 10 seconds). It
+  includes local russh queue admission and the server response, but not Session readiness.
+- `proxy.tunnel_setup_timeout` is the hard wall-clock ceiling for how long the client
+  request waits for complete tunnel establishment, including readiness waits, channel
+  opens and recovery retries (default 30 seconds).
+
+These are independent stage limits under one total cap; no phase silently reuses another
+phase's timeout. Once an SSH channel-open request has been submitted, SSH has no remote
+cancellation message: its background task remains tracked until the server replies or the
+Session dies. A late successful channel is immediately closed, and the pending-open slot is
+retained meanwhile so retries cannot pile up on a destination that is still stuck. The
+number of outstanding open tasks is bounded by the pending-open capacity.
 
 For example, allow a 60-second upload while giving the upstream application 30 seconds to
 begin responding:
@@ -115,8 +135,11 @@ begin responding:
 proxy:
   http:
     listen: 127.0.0.1:2080
-    request_body_timeout: 60s
+    request_send_timeout: 60s
     response_header_timeout: 30s
+  session_ready_timeout: 10s
+  channel_open_timeout: 10s
+  tunnel_setup_timeout: 30s
 ```
 
 A response-header timeout can occur after the request has already been sent upstream;
@@ -202,26 +225,25 @@ for a while (escalating 30s .. 1h) so it can't keep doing it.
 flowchart TD
     A[Client asks for tunnel to host:port] --> B{Destination currently poisoned?}
     B -- Yes --> B1[Reject locally with Blocked<br/>remaining cooldown]
-    B -- No --> C[Acquire pending-open slot for this destination]
-    C --> D{Is there a live SSH session?}
-    D -- No --> D1[Wait for generation / reconnect loop]
-    D1 --> D2[Reconnect with backoff if SSH session itself died]
-    D2 --> E[Open direct-tcpip channel]
+    B -- No --> C{Is there a live SSH session?}
+    C -- No --> C1[Wait within session_ready_timeout]
+    C1 --> C2[Reconnect with backoff if SSH session itself died]
+    C2 --> D[Acquire pending-open slot for this destination]
+    C -- Yes --> D
+    D --> E[Open direct-tcpip channel<br/>within channel_open_timeout]
 
-    D -- Yes --> E
-
-    E --> F{SSH server replied?}
+    E --> F{SSH server replied before the stage or total deadline?}
     F -- Refused --> F1[Rejected<br/>SSH server refused forwarding]
-    F -- No answer before timeout --> F2[OpenTimeout<br/>SSH session is still up; destination is slow/unreachable]
+    F -- No answer before timeout --> F2[OpenTimeout or SetupTimeout<br/>stage or total deadline expired]
     F -- Channel opened --> G[Return ChannelConn to proxy]
 
     E --> H{SSH session died mid-open or keepalive/IO/protocol error?}
     H -- Yes --> H1[connector_loop detects session loss]
     H1 --> H2[Reconnect with exponential backoff]
-    H2 --> H3[Retry the in-flight connect once on the new session]
+    H2 --> H3[Retry within session_ready_timeout and total tunnel_setup_timeout]
     H3 --> I{Did the replacement session live?}
     I -- Yes --> E
-    I -- No --> I1[NoSession / SessionLost]
+    I -- No --> I1[NoSession / SessionLost / SetupTimeout]
 
     F1 --> J[Per-destination failure only
     not a session failure]
@@ -248,7 +270,8 @@ session to be torn down unless the SSH layer itself is what failed.
 - `#<n> <socks5|http> <host:port>: <reason>` (warn) -- one proxied connection failed.
   The reason says whether the SSH session is down (`no SSH session available ...`),
   the server answered but refused (`SSH server refused: ...`), or got no answer
-  (`no answer from the SSH server ... SSH session is up`). Failures are tracked *per
+  (`no answer to SSH channel-open ... SSH session is up`). Session readiness and total
+  tunnel setup deadlines have separate error/metric outcomes. Failures are tracked *per
   destination*: the first two are logged immediately, then the gap between lines
   starts at `log_repeat_interval` and doubles up to 16x, and each line carries the
   running count (`[failure #28, failing for 2m14s]`). A global cap per interval bounds
