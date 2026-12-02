@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 binary="${repo_root}/target/debug/sshproxy"
 sshd_bin="$(command -v sshd || true)"
-for command in ssh-keygen python3 openssl; do
+for command in ssh-keygen python3 openssl nft; do
   command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 [[ -n "$sshd_bin" ]] || { echo "sshd is required" >&2; exit 1; }
@@ -16,17 +16,21 @@ chmod 755 "$work"
 proxy_pid=""
 sshd_pids=()
 echo_pid=""
+late_target_pid=""
+late_nft_table=""
 netem_active=0
 ssh_user="sshproxy-it-$$"
 root_cmd() {
   if [[ "$EUID" -eq 0 ]]; then "$@"; else sudo -n "$@"; fi
 }
 cleanup() {
+  if [[ -n "$late_nft_table" ]]; then root_cmd nft delete table inet "$late_nft_table" 2>/dev/null || true; fi
   if [[ "$netem_active" -eq 1 ]]; then root_cmd tc qdisc del dev lo root 2>/dev/null || true; fi
   [[ -n "$proxy_pid" ]] && kill -KILL "$proxy_pid" 2>/dev/null || true
   for pid in "${sshd_pids[@]}"; do root_cmd kill "$pid" 2>/dev/null || true; done
   root_cmd userdel "$ssh_user" 2>/dev/null || true
   [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
+  [[ -n "$late_target_pid" ]] && kill "$late_target_pid" 2>/dev/null || true
   wait 2>/dev/null || true
   if [[ "${KEEP_TEST_ARTIFACTS:-0}" == 1 ]]; then
     echo "integration artifacts retained at $work" >&2
@@ -208,6 +212,138 @@ RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$log" 2>&1 
 wait_log "$log" 'Established SSH session #1' 'direct SSH session'
 probe_socks
 echo "PASS: direct OpenSSH public-key authentication, host-key pin and SOCKS5 tunnel"
+
+# Delay sshd's TCP connect to a direct-tcpip destination past the caller's
+# channel_open_timeout, then allow it to complete. The caller must receive a SOCKS5
+# timeout, while the detached russh task must consume the late confirmation and close
+# the orphan channel instead of leaving the server-side TCP connection open.
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+late_socks_port="$(free_port)"
+late_metrics_port="$(free_port)"
+late_target_port="$(free_port)"
+late_config="$work/late-channel-open.yml"
+late_log="$work/late-channel-open.log"
+late_accepted="$work/late-channel-accepted"
+late_closed="$work/late-channel-closed"
+late_ready="$work/late-channel-ready"
+python3 - "$late_target_port" "$late_accepted" "$late_closed" "$late_ready" <<'PYLATE_SERVER' >"$work/late-target.log" 2>&1 &
+import asyncio,sys
+port,accepted,closed,ready=int(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4]
+async def handle(reader,writer):
+    open(accepted,'w').write('accepted')
+    try:
+        data=await asyncio.wait_for(reader.read(1), timeout=10)
+        open(closed,'w').write('eof' if data == b'' else 'data')
+    except asyncio.TimeoutError:
+        open(closed,'w').write('timeout')
+    finally:
+        writer.close()
+        try: await writer.wait_closed()
+        except OSError: pass
+async def main():
+    server=await asyncio.start_server(handle,'127.0.0.1',port)
+    open(ready,'w').write('ready')
+    async with server: await server.serve_forever()
+asyncio.run(main())
+PYLATE_SERVER
+late_target_pid=$!
+for _ in $(seq 1 100); do [[ -s "$late_ready" ]] && break; sleep .02; done
+[[ -s "$late_ready" ]] || { echo 'late-open target listener did not become ready' >&2; exit 1; }
+cat >"$late_config" <<CONFIG
+proxy:
+  socks5:
+    listen: 127.0.0.1:${late_socks_port}
+  session_ready_timeout: 10s
+  channel_open_timeout: 500ms
+  tunnel_setup_timeout: 5s
+ssh:
+  user: ${user}
+  identity_file: ${client_key}
+  server: 127.0.0.1:${ssh_port_1}
+  server_public_key_file: ${work}/host_key_1.pub
+  backoff:
+    min_delay: 200ms
+    max_delay: 1s
+    factor: 2.0
+  keepalive:
+    interval: 1s
+    threshold: 2
+metrics:
+  listen: 127.0.0.1:${late_metrics_port}
+CONFIG
+RUST_LOG=debug "$binary" -c "$late_config" --no-ui --log-format systemd >"$late_log" 2>&1 & proxy_pid=$!
+wait_log "$late_log" 'Established SSH session #1' 'late-channel test SSH session'
+late_nft_table="sshproxy_late_$$"
+root_cmd nft add table inet "$late_nft_table"
+root_cmd nft add chain inet "$late_nft_table" output '{' type filter hook output priority 0 ';' policy accept ';' '}'
+root_cmd nft add rule inet "$late_nft_table" output oifname lo ip daddr 127.0.0.1 tcp dport "$late_target_port" drop
+python3 - "$late_socks_port" "$late_target_port" <<'PYSOCKS'
+import socket,sys
+proxy,target=int(sys.argv[1]),int(sys.argv[2])
+s=socket.create_connection(('127.0.0.1',proxy),timeout=5); s.settimeout(5)
+def exact(n):
+    data=b''
+    while len(data)<n:
+        part=s.recv(n-len(data))
+        if not part: raise RuntimeError('unexpected EOF')
+        data+=part
+    return data
+s.sendall(b'\x05\x01\x00')
+assert exact(2)==b'\x05\x00'
+s.sendall(b'\x05\x01\x00\x01\x7f\x00\x00\x01'+target.to_bytes(2,'big'))
+reply=exact(4)
+assert reply[1]==6, f'expected SOCKS5 ConnectionTimeout (6), got {reply!r}'
+if reply[3]==1: exact(6)
+elif reply[3]==4: exact(18)
+elif reply[3]==3: exact(exact(1)[0]+2)
+s.close()
+PYSOCKS
+# Let the first SYN and its first retransmission be dropped. Releasing the rule
+# allows the already-enqueued direct-tcpip request to complete after its caller left.
+sleep 2
+root_cmd nft delete table inet "$late_nft_table"
+late_nft_table=""
+python3 - "$late_metrics_port" "$late_accepted" "$late_closed" <<'PYLATE_CHECK'
+import os,sys,time,urllib.request
+metrics_port,accepted,closed=int(sys.argv[1]),sys.argv[2],sys.argv[3]
+deadline=time.monotonic()+10
+while time.monotonic()<deadline:
+    try:
+        body=urllib.request.urlopen(f'http://127.0.0.1:{metrics_port}/metrics',timeout=1).read().decode()
+    except Exception:
+        time.sleep(.1); continue
+    value=next((line.split()[-1] for line in body.splitlines()
+                if line.startswith('sshproxy_ssh_channel_open_late_responses_total ')), '0')
+    if value != '0' and os.path.exists(accepted):
+        break
+    time.sleep(.1)
+else:
+    raise SystemExit('late SSH channel-open confirmation was not observed')
+close_deadline=time.monotonic()+6
+while time.monotonic()<close_deadline:
+    if os.path.exists(closed):
+        result=open(closed).read()
+        if result != 'eof': raise SystemExit(f'late channel was not closed cleanly: {result}')
+        break
+    time.sleep(.1)
+else:
+    raise SystemExit('late-confirmed SSH channel remained open; orphan close was not observed')
+PYLATE_CHECK
+grep -q 'was confirmed late' "$late_log" || { cat "$late_log" >&2; echo 'missing late channel confirmation log' >&2; exit 1; }
+grep -q 'closing orphan channel' "$late_log" || { cat "$late_log" >&2; echo 'missing orphan channel close log' >&2; exit 1; }
+socks_port="$late_socks_port"
+probe_socks
+session_count="$(grep -c 'Established SSH session' "$late_log" || true)"
+[[ "$session_count" == 1 ]] || { cat "$late_log" >&2; echo "late-open test unexpectedly reconnected SSH (${session_count} sessions)" >&2; exit 1; }
+echo "PASS: timed-out direct-tcpip open completed late; orphan channel was closed and the SSH session stayed healthy"
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+kill "$late_target_pid" 2>/dev/null || true; wait "$late_target_pid" 2>/dev/null || true; late_target_pid=""
+socks_port="$(free_port)"
+config="$work/direct-after-late.yml"; log="$work/direct-after-late.log"
+write_config "$config" "$client_key" "$work/host_key_1.pub" "$ssh_port_1" no
+RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$log" 2>&1 & proxy_pid=$!
+wait_log "$log" 'Established SSH session #1' 'direct SSH session after late-open regression'
+probe_socks
 
 # Constrain only this proxy process to 64 descriptors. Keep idle clients open until
 # accept(2) reaches EMFILE, then close them and prove the accept loop recovers.

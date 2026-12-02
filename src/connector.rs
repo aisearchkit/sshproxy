@@ -33,13 +33,31 @@ pub fn is_ssh_session_invalidated(error: &io::Error) -> bool {
     .is_some()
 }
 
+/// Independent limits for establishing one destination tunnel.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectTimeouts {
+  /// Maximum time spent waiting for an active SSH Session (including recovery after
+  /// a Session dies while opening a channel).
+  pub session_ready: Duration,
+  /// Maximum caller wait for one direct-tcpip open operation to complete, including
+  /// local russh queue admission and the SSH server's response.
+  pub channel_open: Duration,
+  /// Hard wall-clock ceiling for the caller's complete establishment wait, including
+  /// session waits, channel opens, and recovery retries. A channel-open can be
+  /// cancelled while waiting for local russh queue admission; after it is enqueued,
+  /// SSH has no remote cancellation message, so its bounded background task remains
+  /// until the server replies or the Session dies and closes any late successful channel.
+  /// The number of such outstanding tasks is bounded by the pending-open capacity.
+  pub total: Duration,
+}
+
 pub trait Connector {
   type Connection: AsyncRead + AsyncWrite + AsyncClose + Unpin + Send + 'static;
   fn connect(
     &self,
     dst: &InetAddr,
     src: &SocketAddr,
-    timeout: Duration,
+    timeouts: ConnectTimeouts,
   ) -> impl Future<Output = Result<Self::Connection, ConnectError>> + Send;
 }
 
@@ -56,11 +74,12 @@ pub enum ConnectError {
   /// The destination is on the local block-list because a previous request for it
   /// crashed the SSH session (see `ssh_connector`'s `poison_destination`).
   Blocked { remaining: Duration },
-  /// No SSH session became available before the deadline -- the SSH link is down
-  /// and (re)connecting.
+  /// No SSH session became available within `proxy.session_ready_timeout` -- the SSH
+  /// link is down and (re)connecting.
   NoSession { waited: Duration },
-  /// The SSH session is up, but the SSH server did not answer the channel-open
-  /// request in time -- typically the destination silently drops packets.
+  /// The SSH session is up, but the direct-tcpip open operation did not complete
+  /// within `proxy.channel_open_timeout` -- it may be waiting for local russh queue
+  /// capacity or for the SSH server to answer (for example, a silent destination).
   OpenTimeout { waited: Duration },
   /// Not even attempted: an earlier open request for this destination got no answer
   /// and is still pending on the SSH server. sshd resolves and connects `direct-tcpip`
@@ -74,9 +93,17 @@ pub enum ConnectError {
   CapacityExceeded { max_pending: usize },
   /// The SSH server answered, and refused to open the channel.
   Rejected { reason: String },
-  /// The SSH session died while this request was in flight, and there was no time
-  /// left to retry on its replacement.
+  /// The SSH session died while this request was in flight and recovery was
+  /// deliberately abandoned (for example, repeated confirmed session-wide parse-bug
+  /// failures).
   SessionLost { detail: String },
+  /// The local background task that owns an SSH channel-open request ended without
+  /// returning a result. This is a local task failure, not proof that the SSH Session
+  /// itself is unhealthy.
+  ChannelOpenTaskFailed { detail: String },
+  /// The complete destination-tunnel establishment operation exceeded
+  /// `proxy.tunnel_setup_timeout`, its hard wall-clock cap.
+  SetupTimeout { waited: Duration },
 }
 
 impl fmt::Display for ConnectError {
@@ -90,13 +117,12 @@ impl fmt::Display for ConnectError {
       ),
       ConnectError::NoSession { waited } => write!(
         f,
-        "no SSH session available after {:.0}s (SSH link is down, reconnecting)",
+        "no SSH session became ready within {:.0}s (SSH link is down, reconnecting; see proxy.session_ready_timeout)",
         waited.as_secs_f32()
       ),
       ConnectError::OpenTimeout { waited } => write!(
         f,
-        "no answer from the SSH server after {:.0}s (SSH session is up; destination unreachable or filtered, \
-         or just slow: see proxy.connect_timeout)",
+        "SSH channel-open did not complete within {:.0}s (SSH session is up; local queue or remote destination is slow/unresponsive; see proxy.channel_open_timeout)",
         waited.as_secs_f32()
       ),
       ConnectError::Suspended => write!(
@@ -109,6 +135,12 @@ impl fmt::Display for ConnectError {
       ),
       ConnectError::Rejected { reason } => write!(f, "SSH server refused: {reason}"),
       ConnectError::SessionLost { detail } => write!(f, "SSH session dropped while connecting ({detail})"),
+      ConnectError::ChannelOpenTaskFailed { detail } => write!(f, "SSH channel-open background task failed ({detail})"),
+      ConnectError::SetupTimeout { waited } => write!(
+        f,
+        "destination tunnel establishment exceeded {:.0}s (see proxy.tunnel_setup_timeout)",
+        waited.as_secs_f32()
+      ),
     }
   }
 }
@@ -135,6 +167,7 @@ mod tests {
     }
     .to_string();
     assert!(open_timeout.contains("SSH session is up"), "{open_timeout}");
+    assert!(open_timeout.contains("proxy.channel_open_timeout"), "{open_timeout}");
     let no_session = ConnectError::NoSession {
       waited: Duration::from_secs(10),
     }

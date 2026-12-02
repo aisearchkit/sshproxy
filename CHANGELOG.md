@@ -2,6 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Remove the ineffective HTTP `upstream_handshake_timeout`: Hyper's HTTP/1 client
+  handshake only constructs local objects and performs no upstream network I/O.
+- Rename HTTP `request_body_timeout` to `request_send_timeout` because the bounded
+  operation includes request headers and body, and require the request write to flush
+  before starting the response-header deadline, including requests with an empty body.
+- Split SSH establishment timing into `session_ready_timeout`, `channel_open_timeout`,
+  and a hard `tunnel_setup_timeout` ceiling; expose the HTTP client-header deadline as
+  `proxy.http.client_header_timeout` instead of leaving it hard-coded.
+- Gracefully stop idle HTTP/metrics keep-alive connections while allowing established
+  CONNECT/SOCKS5 tunnels to drain; restore the terminal and preserve signal exit codes on
+  the hard-exit path.
+- Preserve per-destination pending-open suspension when the original client cancels while
+  an SSH channel-open is still outstanding.
+- Resolve proxy and SSH tuning defaults once at the configuration boundary, including
+  SSH channel window and packet sizes, so runtime components consume complete settings
+  without repeated fallbacks.
+- Separate pure terminal status-bar rendering from terminal lifecycle, logging and signal
+  handling so rendering can be tested independently of terminal ownership.
+- Correct the SOCKS5 mapping for SSH session-readiness failure: report GeneralFailure rather
+  than misclassifying an unavailable SSH link as a destination connection timeout.
+- Report the overall SSH connection-attempt deadline without falsely attributing it to the
+  target host when the jump-host stage may have been the one that stalled.
+- Bound DNS lookups on dedicated resolver threads across timed-out SSH reconnect attempts
+  so a stalled system resolver cannot exhaust Tokio's blocking pool or delay runtime shutdown.
+- Make the hard SSH tunnel-setup deadline win over a Session published at or after expiry;
+  do not start channel-open queue admission once the caller's total wait budget has elapsed.
+- Cancel channel-open attempts that are still waiting for local russh queue capacity when
+  their caller times out or disconnects; after enqueue, keep tracking the server response
+  and close any late successful channel. Guard the oneshot result handoff as well, so a
+  receiver dropped just after a successful send cannot orphan a confirmed SSH channel.
+- Add a real-OpenSSH delayed-connect regression: the caller times out, the server later
+  confirms the channel, and the test verifies the orphan is closed without reconnecting
+  or harming the healthy SSH Session.
+
 ## [0.0.8] — protocol-scoped timeout configuration (2026-12-01)
 
 ### Configuration
@@ -25,32 +61,6 @@ All notable changes to this project are documented in this file.
 
 ### Diagnostics
 - Clarify successful tunnel completion logs by reporting the first half-close direction instead of the potentially alarming phrase `first EOF`; retain explicit EOF context on I/O-error records.
-
-## [Unreleased]
-
-### HTTP proxy
-- Separate HTTP request-body forwarding and upstream response-header wait deadlines; preserve `request_timeout` as the backwards-compatible fallback, and identify which phase timed out.
-- Track request-body completion through the upstream writer flush without buffering the body; keep response bodies streamed as before.
-
-### Tests
-- Verify that a slow upload followed by a delayed upstream response succeeds when each phase is within its own timeout, even when combined elapsed time exceeds the response timeout.
-- Verify independent HTTP request-body and response timeout configuration parsing.
-
-### Diagnostics
-- Add `--log-file` for persistent, daily-rotated UTC log files while preserving stderr/UI output; file writes use a background worker and retain `RUST_LOG` filtering.
-- Accept `--noui` as an alias for `--no-ui`.
-
-### Reliability
-- Balance channel-open in-flight metrics on detached-task panic/cancellation with an RAII guard; classify task termination separately from SSH session loss and avoid waiting for a replacement generation when no session failure was established.
-
-### Tests
-- Cover channel-open metric guard normal completion and abnormal-drop accounting.
-
-### Diagnostics
-- Add request-correlated russh 0.65.4 Session diagnostics for channel-open sender-capacity wait, ordinary-queue residence time, pending-data gate state, queued channel count/bytes, ordinary/priority/inbound-channel queue depths, peer-window exhaustion, and bounded channel-data queue waits. The patch preserves the existing scheduling and flow-control behavior.
-
-### Tests
-- Add real-OpenSSH channel-open scheduling regression coverage while one or multiple channels carry sustained bidirectional traffic, including a non-reading destination that forces TCP backpressure. Report P50/P95/P99/max open latency and compare against an idle baseline.
 
 ## [0.0.5] — SSH channel close correctness and tunnel diagnostics (2026-12-01)
 
@@ -81,6 +91,19 @@ All notable changes to this project are documented in this file.
 This release adds diagnostics only; it does not change SSH Session scheduling, channel flow control, or tunnel behavior. It does not claim Production Ready; see [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
 
 ## [0.0.3] — request tracing and connection diagnostics (2026-11-30)
+### SSH scheduling diagnostics
+- Add request-correlated russh 0.65.4 Session diagnostics for channel-open sender-capacity wait,
+  ordinary-queue residence time, pending-data gate state, queued channel count/bytes,
+  ordinary/priority/inbound-channel queue depths, peer-window exhaustion, and bounded
+  channel-data queue waits. The patch preserves existing scheduling and flow control.
+- Add real-OpenSSH channel-open scheduling regression coverage under sustained bidirectional
+  traffic and TCP backpressure, reporting P50/P95/P99/max latency against an idle baseline.
+
+### Reliability
+- Balance channel-open in-flight metrics on detached-task panic/cancellation with an RAII guard;
+  classify task termination separately from SSH session loss and avoid waiting for a replacement
+  generation when no session failure was established.
+
 
 ### Diagnostics
 - Add process-wide per-request trace IDs across SOCKS5, HTTP forward/CONNECT, SSH channel-open, late-response cleanup, and tunnel termination logs.

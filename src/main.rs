@@ -1,4 +1,5 @@
 mod async_close;
+mod cli;
 mod config;
 mod connect_log;
 mod connector;
@@ -6,6 +7,7 @@ mod deserializers;
 mod inet_addr;
 mod init;
 mod log_throttle;
+mod logging;
 mod metrics;
 mod proxy_http;
 mod proxy_socks5;
@@ -15,13 +17,11 @@ mod tunnel;
 mod ui;
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use env_logger::{Target, WriteStyle};
 use log::Level;
 use russh::keys::PrivateKey as SSHPrivateKey;
@@ -29,50 +29,10 @@ use russh::keys::PublicKey as SSHPublicKey;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::{net, task};
-use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_appender::non_blocking::WorkerGuard;
 
-#[derive(Copy, Clone, PartialEq, ValueEnum, Default)]
-enum LogFormat {
-  /// Default env_logger format
-  #[default]
-  Default,
-  /// Systemd-compatible format
-  Systemd,
-}
-
-impl FromStr for LogFormat {
-  type Err = String;
-
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    match s {
-      "default" => Ok(LogFormat::Default),
-      "systemd" => Ok(LogFormat::Systemd),
-      _ => Err("Unsupported log format".to_owned()),
-    }
-  }
-}
-
-#[derive(Parser)]
-#[command(
-  version,
-  about = "An SSH-tunneled HTTP/SOCKS5 forward proxy. Run `sshproxy init` for an interactive setup wizard."
-)]
-struct Args {
-  /// Configuration file
-  #[arg(long = "config", short = 'c', value_name = "FILE")]
-  config_path: PathBuf,
-  /// Log format
-  #[arg(long = "log-format", value_name = "FORMAT", value_enum, default_value_t)]
-  log_format: LogFormat,
-  /// Append logs to a daily-rotated file (for example, ./logs/sshproxy.log)
-  #[arg(long = "log-file", value_name = "FILE")]
-  log_file: Option<PathBuf>,
-  /// Plain log output on stderr: no screen clearing, no status bar. Implied when stderr
-  /// is not a terminal or `--log-format systemd` is used
-  #[arg(long = "no-ui", visible_alias = "noui")]
-  no_ui: bool,
-}
+use crate::cli::{Args, LogFormat};
+use crate::logging::{TeeLogWriter, report_dropped_log_lines, rolling_log_appender};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -96,116 +56,6 @@ async fn main() -> ExitCode {
     .unwrap_or_else(|e| e)
 }
 
-/// Sends each formatted log line to the normal output and the background file appender.
-/// The file side is non-blocking, so slow disk I/O does not stall Tokio tasks.
-struct TeeLogWriter {
-  output: Box<dyn Write + Send>,
-  file: tracing_appender::non_blocking::NonBlocking,
-}
-
-impl Write for TeeLogWriter {
-  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.output.write_all(buf)?;
-    self.file.write_all(buf)?;
-    Ok(buf.len())
-  }
-
-  fn flush(&mut self) -> io::Result<()> {
-    self.output.flush()?;
-    self.file.flush()
-  }
-}
-
-fn report_dropped_log_lines(counter: Option<&ErrorCounter>, ui: Option<&Arc<ui::Ui>>) {
-  let dropped = counter.map_or(0, ErrorCounter::dropped_lines);
-  if dropped == 0 {
-    return;
-  }
-  let message = format!("file log queue was saturated; {dropped} log lines were dropped");
-  if let Some(ui) = ui {
-    ui.push_alert(Level::Warn, &message);
-  } else {
-    eprintln!("WARNING: {message}");
-  }
-}
-
-fn rolling_log_appender(path: &Path) -> io::Result<RollingFileAppender> {
-  let parent = path
-    .parent()
-    .filter(|p| !p.as_os_str().is_empty())
-    .unwrap_or(Path::new("."));
-  let prefix = path
-    .file_stem()
-    .filter(|value| !value.is_empty())
-    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "log file path must include a filename"))?
-    .to_string_lossy()
-    .into_owned();
-  let suffix = path.extension().map(|value| value.to_string_lossy().into_owned());
-  let mut builder = RollingFileAppender::builder()
-    .rotation(Rotation::DAILY)
-    .filename_prefix(prefix);
-  if let Some(suffix) = suffix {
-    builder = builder.filename_suffix(suffix);
-  }
-  builder.build(parent).map_err(io::Error::other)
-}
-
-#[cfg(test)]
-mod logging_tests {
-  use super::*;
-  use std::fs;
-  use std::time::{SystemTime, UNIX_EPOCH};
-
-  #[test]
-  fn daily_log_appender_writes_and_flushes_before_guard_drop_returns() {
-    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let directory = std::env::temp_dir().join(format!("sshproxy-log-test-{}-{unique}", std::process::id()));
-    fs::create_dir_all(&directory).unwrap();
-    let requested_path = directory.join("sshproxy.log");
-    let appender = rolling_log_appender(&requested_path).unwrap();
-    let (mut writer, guard) = tracing_appender::non_blocking(appender);
-    writer.write_all(b"first process\n").unwrap();
-    drop(writer);
-    drop(guard);
-
-    // A second process on the same UTC day must append rather than truncate.
-    let appender = rolling_log_appender(&requested_path).unwrap();
-    let (mut writer, guard) = tracing_appender::non_blocking(appender);
-    writer.write_all(b"second process\n").unwrap();
-    drop(writer);
-    drop(guard);
-
-    let entries = fs::read_dir(&directory)
-      .unwrap()
-      .collect::<Result<Vec<_>, _>>()
-      .unwrap();
-    assert_eq!(entries.len(), 1, "one daily log file should be created");
-    let content = fs::read_to_string(entries[0].path()).unwrap();
-    assert_eq!(content, "first process\nsecond process\n");
-    fs::remove_dir_all(directory).unwrap();
-  }
-
-  #[test]
-  fn log_file_path_must_have_a_filename() {
-    assert!(rolling_log_appender(Path::new(".")).is_err());
-  }
-
-  #[test]
-  fn no_ui_alias_and_log_file_argument_are_accepted() {
-    let args = Args::try_parse_from([
-      "sshproxy",
-      "--config",
-      "config.yml",
-      "--noui",
-      "--log-file",
-      "logs/sshproxy.log",
-    ])
-    .unwrap();
-    assert!(args.no_ui);
-    assert_eq!(args.log_file, Some(PathBuf::from("logs/sshproxy.log")));
-  }
-}
-
 const MAX_TUNNEL_BUFFER_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Checks the worst-case pair of per-direction copy buffers for every accepted client.
@@ -225,20 +75,20 @@ async fn main_with_result() -> Result<(), ExitCode> {
     ExitCode::from(3)
   })?;
 
-  let allow_unauthenticated_remote = config.proxy.allow_unauthenticated_remote;
-  let connect_timeout = config
-    .proxy
-    .connect_timeout
-    .unwrap_or(config::DEFAULT_SSH_CHANNEL_OPEN_TIMEOUT);
-  let buffer_size = config.proxy.buffer_size.unwrap_or(32 * 1024);
-  let max_connections = config.proxy.max_connections.unwrap_or(1024);
+  // Resolve every proxy default once at the configuration boundary. Runtime code
+  // receives complete settings and never repeats fallback logic.
+  let proxy_config = config.proxy.resolve();
+  let allow_unauthenticated_remote = proxy_config.allow_unauthenticated_remote;
+  let connect_timeouts = proxy_config.connect_timeouts;
+  let buffer_size = proxy_config.buffer_size;
+  let max_connections = proxy_config.max_connections;
   if !buffer_budget_within_limit(max_connections, buffer_size) {
     eprintln!("proxy.max_connections × proxy.buffer_size × 2 exceeds the 512 MiB buffer budget");
     return Err(ExitCode::from(3));
   }
   let connection_limit = Arc::new(Semaphore::new(max_connections));
 
-  if config.proxy.http.is_none() && config.proxy.socks5.is_none() {
+  if proxy_config.http.is_none() && proxy_config.socks5.is_none() {
     eprintln!("No listening addresses configured");
     return Err(ExitCode::from(3));
   }
@@ -258,7 +108,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
     ExitCode::from(3)
   })?;
 
-  let http_listener = match &config.proxy.http {
+  let http_listener = match &proxy_config.http {
     Some(http_config) => net::TcpListener::bind(http_config.listen_addr)
       .await
       .map(Some)
@@ -269,7 +119,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
       })?,
     None => None,
   };
-  let socks5_listener = match &config.proxy.socks5 {
+  let socks5_listener = match &proxy_config.socks5 {
     Some(socks5_config) => net::TcpListener::bind(socks5_config.listen_addr)
       .await
       .map(Some)
@@ -456,16 +306,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
     tokio::spawn(ui::run_ticker(ui.clone()));
   }
 
-  let ssh_backoff_config = config.ssh.backoff.unwrap_or_else(|| config::SshBackoffConfig {
-    min_delay: Duration::from_secs(1),
-    max_delay: Duration::from_secs(10),
-    factor: 2.0,
-  });
-  let ssh_keepalive_config = config.ssh.keepalive.unwrap_or_else(|| config::SshKeepaliveConfig {
-    interval: Duration::from_secs(5),
-    threshold: 3,
-  });
-  let log_repeat_interval = config.ssh.log_repeat_interval.unwrap_or(Duration::from_secs(60));
+  let ssh_tuning = config.ssh.resolve_tuning();
   let preferred = ssh_connector::build_preferred(config.ssh.compression, &config.ssh.ciphers, &config.ssh.kex)
     .map_err(|e| {
       eprintln!("Invalid SSH algorithm preference: {e}");
@@ -501,7 +342,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
     }
     None => None,
   };
-  let reporter = Arc::new(connect_log::ConnectReporter::new(log_repeat_interval));
+  let reporter = Arc::new(connect_log::ConnectReporter::new(ssh_tuning.log_repeat_interval));
   match &jump {
     Some(jump) => log::info!(
       "Connecting to SSH server {} as `{}`, via jump host {} as `{}`",
@@ -522,39 +363,33 @@ async fn main_with_result() -> Result<(), ExitCode> {
     server_addr: config.ssh.server_addr.with_default_port(22),
     server_key: ssh_server_key,
     jump,
-    backoff_min_delay: ssh_backoff_config.min_delay,
-    backoff_max_delay: ssh_backoff_config.max_delay,
-    backoff_factor: ssh_backoff_config.factor,
-    keepalive_interval: ssh_keepalive_config.interval,
-    keepalive_threshold: ssh_keepalive_config.threshold,
-    log_repeat_interval,
+    backoff_min_delay: ssh_tuning.backoff_min_delay,
+    backoff_max_delay: ssh_tuning.backoff_max_delay,
+    backoff_factor: ssh_tuning.backoff_factor,
+    keepalive_interval: ssh_tuning.keepalive_interval,
+    keepalive_threshold: ssh_tuning.keepalive_threshold,
+    log_repeat_interval: ssh_tuning.log_repeat_interval,
     preferred,
-    window_size: config.ssh.window_size,
-    max_packet_size: config.ssh.max_packet_size,
+    window_size: ssh_tuning.window_size,
+    max_packet_size: ssh_tuning.max_packet_size,
     metrics: metrics.clone(),
   };
   let connector = Arc::new(ssh_connector::Connector::new(ssh_config).await);
   let (shutdown_tx, shutdown_rx) = watch::channel(false);
   let mut servers = JoinSet::new();
   if let Some(listener) = http_listener {
-    let listener_config = config.proxy.http.as_ref().expect("HTTP listener config must exist");
-    let proxy_config = proxy_http::Config {
-      connect_timeout,
-      upstream_handshake_timeout: listener_config
-        .upstream_handshake_timeout
-        .unwrap_or(config::DEFAULT_HTTP_UPSTREAM_HANDSHAKE_TIMEOUT),
-      request_body_timeout: listener_config
-        .request_body_timeout
-        .unwrap_or(config::DEFAULT_HTTP_REQUEST_BODY_TIMEOUT),
-      response_header_timeout: listener_config
-        .response_header_timeout
-        .unwrap_or(config::DEFAULT_HTTP_RESPONSE_HEADER_TIMEOUT),
+    let listener_config = proxy_config.http.expect("HTTP listener config must exist");
+    let http_runtime_config = proxy_http::Config {
+      connect_timeouts,
+      client_header_timeout: listener_config.client_header_timeout,
+      request_send_timeout: listener_config.request_send_timeout,
+      response_header_timeout: listener_config.response_header_timeout,
       buffer_size,
       connection_limit: connection_limit.clone(),
     };
     servers.spawn(proxy_http::serve_requests(
       listener,
-      proxy_config,
+      http_runtime_config,
       connector.clone(),
       metrics.clone(),
       reporter.clone(),
@@ -562,18 +397,16 @@ async fn main_with_result() -> Result<(), ExitCode> {
     ));
   }
   if let Some(listener) = socks5_listener {
-    let listener_config = config.proxy.socks5.as_ref().expect("SOCKS5 listener config must exist");
-    let proxy_config = proxy_socks5::Config {
-      connect_timeout,
-      negotiation_timeout: listener_config
-        .negotiation_timeout
-        .unwrap_or(config::DEFAULT_SOCKS5_NEGOTIATION_TIMEOUT),
+    let listener_config = proxy_config.socks5.expect("SOCKS5 listener config must exist");
+    let socks5_runtime_config = proxy_socks5::Config {
+      connect_timeouts,
+      negotiation_timeout: listener_config.negotiation_timeout,
       buffer_size,
       connection_limit: connection_limit.clone(),
     };
     servers.spawn(proxy_socks5::serve_requests(
       listener,
-      proxy_config,
+      socks5_runtime_config,
       connector.clone(),
       metrics.clone(),
       reporter.clone(),
@@ -602,7 +435,9 @@ async fn main_with_result() -> Result<(), ExitCode> {
         // here would turn the 30-second deadline into an unbounded best-effort
         // timeout. The log call above is synchronous; exit now and let the OS
         // reclaim every remaining descriptor and task at this hard boundary.
-        std::process::exit(0);
+        // `process::exit` skips Drop, so restore the user's terminal explicitly first.
+        drop(_ui_guard);
+        std::process::exit(i32::from(code));
       }
       report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
       Err(ExitCode::from(code))
@@ -623,160 +458,5 @@ async fn main_with_result() -> Result<(), ExitCode> {
 }
 
 #[cfg(test)]
-mod production_safety_tests {
-  use super::*;
-  use std::net::SocketAddr;
-  use std::sync::Arc;
-  use std::time::Duration;
-
-  use crate::connect_log::ConnectReporter;
-  use crate::connector::{ConnectError, Connector};
-  use crate::inet_addr::InetAddr;
-  use crate::metrics::Metrics;
-  use tokio::io::DuplexStream;
-  use tokio::net::{TcpListener, TcpStream};
-  use tokio::sync::{Semaphore, watch};
-
-  struct NeverConnector;
-
-  impl Connector for NeverConnector {
-    type Connection = DuplexStream;
-
-    async fn connect(
-      &self,
-      _dst: &InetAddr,
-      _src: &SocketAddr,
-      _timeout: Duration,
-    ) -> Result<Self::Connection, ConnectError> {
-      Err(ConnectError::NoSession { waited: Duration::ZERO })
-    }
-  }
-
-  #[test]
-  fn default_connection_and_buffer_limits_fit_the_memory_budget() {
-    assert!(buffer_budget_within_limit(1024, 32 * 1024));
-  }
-
-  #[test]
-  fn accepts_exactly_the_configured_memory_budget() {
-    assert!(buffer_budget_within_limit(1024, 256 * 1024));
-  }
-
-  #[test]
-  fn rejects_memory_budget_overflow_and_excessive_capacity() {
-    assert!(!buffer_budget_within_limit(1024, 256 * 1024 + 1));
-    assert!(!buffer_budget_within_limit(usize::MAX, usize::MAX));
-  }
-  async fn wait_for_active(metrics: &Metrics, expected: u64) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-      loop {
-        let snapshot = metrics.snapshot();
-        if snapshot.http.active + snapshot.socks5.active == expected {
-          break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-      }
-    })
-    .await
-    .unwrap_or_else(|_| {
-      let snapshot = metrics.snapshot();
-      panic!(
-        "aggregate active connection count did not reach {expected}; HTTP={}, SOCKS5={}",
-        snapshot.http.active, snapshot.socks5.active
-      );
-    });
-  }
-
-  async fn wait_for_total(metrics: &Metrics, expected: u64) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-      loop {
-        let snapshot = metrics.snapshot();
-        if snapshot.http.total + snapshot.socks5.total == expected {
-          break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-      }
-    })
-    .await
-    .expect("accepted connection count should reach the expected value");
-  }
-
-  #[tokio::test]
-  async fn http_and_socks5_share_the_aggregate_connection_limit_and_release_permits() {
-    let limit = Arc::new(Semaphore::new(4));
-    let metrics = Metrics::new();
-    let connector = Arc::new(NeverConnector);
-    let reporter = Arc::new(ConnectReporter::new(Duration::ZERO));
-
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socks_addr = socks_listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let http_server = tokio::spawn(crate::proxy_http::serve_requests(
-      http_listener,
-      crate::proxy_http::Config {
-        connect_timeout: Duration::from_secs(1),
-        upstream_handshake_timeout: Duration::from_secs(5),
-        request_body_timeout: Duration::from_secs(5),
-        response_header_timeout: Duration::from_secs(5),
-        buffer_size: 1024,
-        connection_limit: limit.clone(),
-      },
-      connector.clone(),
-      metrics.clone(),
-      reporter.clone(),
-      shutdown_rx.clone(),
-    ));
-    let socks_server = tokio::spawn(crate::proxy_socks5::serve_requests(
-      socks_listener,
-      crate::proxy_socks5::Config {
-        connect_timeout: Duration::from_secs(1),
-        negotiation_timeout: Duration::from_secs(5),
-        buffer_size: 1024,
-        connection_limit: limit.clone(),
-      },
-      connector,
-      metrics.clone(),
-      reporter,
-      shutdown_rx,
-    ));
-
-    let mut clients = Vec::new();
-    clients.push(TcpStream::connect(http_addr).await.unwrap());
-    clients.push(TcpStream::connect(socks_addr).await.unwrap());
-    clients.push(TcpStream::connect(http_addr).await.unwrap());
-    clients.push(TcpStream::connect(socks_addr).await.unwrap());
-    wait_for_active(&metrics, 4).await;
-
-    // These connections complete the TCP handshake but must remain queued because
-    // the aggregate permit pool is exhausted across both protocol listeners.
-    let extra_http = TcpStream::connect(http_addr).await.unwrap();
-    let extra_socks = TcpStream::connect(socks_addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let full = metrics.snapshot();
-    assert_eq!(full.http.active + full.socks5.active, 4);
-
-    // Closing any accepted client returns its shared permit, allowing one queued
-    // connection from either listener to proceed without exceeding the cap.
-    drop(clients.remove(0));
-    wait_for_total(&metrics, 5).await;
-    wait_for_active(&metrics, 4).await;
-
-    drop(clients);
-    drop(extra_http);
-    drop(extra_socks);
-    wait_for_active(&metrics, 0).await;
-
-    shutdown_tx.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      let (http_result, socks_result) = tokio::join!(http_server, socks_server);
-      http_result.unwrap();
-      socks_result.unwrap();
-    })
-    .await
-    .expect("both listeners should drain and release all connection permits");
-    assert_eq!(limit.available_permits(), 4);
-  }
-}
+#[path = "tests/main.rs"]
+mod tests;
