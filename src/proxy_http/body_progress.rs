@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use bytes::Buf;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
@@ -100,13 +101,24 @@ impl<T: AsyncWrite> AsyncWrite for FlushSignalIo<T> {
 pub(super) struct BodyCompletion<B> {
   inner: Pin<Box<B>>,
   progress: Arc<RequestProgress>,
+  expected_body_bytes: Option<u64>,
+  observed_body_bytes: u64,
 }
 
-impl<B> BodyCompletion<B> {
+impl<B: HttpBody> BodyCompletion<B> {
   pub(super) fn new(inner: B, progress: Arc<RequestProgress>) -> Self {
+    let expected_body_bytes = inner.size_hint().exact();
+    if expected_body_bytes == Some(0) {
+      // Hyper may consider a known-empty body complete without polling it for None.
+      // The request headers still need a successful upstream flush before the send
+      // phase is considered complete.
+      progress.body_stream_complete();
+    }
     Self {
       inner: Box::pin(inner),
       progress,
+      expected_body_bytes,
+      observed_body_bytes: 0,
     }
   }
 }
@@ -123,6 +135,18 @@ where
     match this.inner.as_mut().poll_frame(cx) {
       Poll::Ready(Some(Ok(frame))) => {
         this.progress.body_frame_polled();
+        if let Some(expected) = this.expected_body_bytes
+          && let Some(data) = frame.data_ref()
+        {
+          this.observed_body_bytes = this.observed_body_bytes.saturating_add(data.remaining() as u64);
+          if this.observed_body_bytes >= expected {
+            // For a fixed-length HTTP/1 body, Hyper can stop polling once the
+            // declared byte count has been emitted and never ask for a final None.
+            // The transport flush signal below still gates completion, ensuring
+            // these bytes have actually been written and flushed upstream.
+            this.progress.body_stream_complete();
+          }
+        }
         Poll::Ready(Some(Ok(frame)))
       }
       Poll::Ready(None) => {

@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.10] — HTTP request-body completion and timeout correctness (2026-12-02)
+
+### HTTP forward reliability
+- Detect completion of fixed-length request bodies from their declared byte count instead of relying solely on Hyper polling the body stream for a final `None`; still require the corresponding upstream transport flush before starting the response-header deadline.
+- Preserve cancellation of a backpressured upstream request when `request_send_timeout` expires, and verify upstream-driver cleanup and client keep-alive behavior after response timeouts.
+- Add a regression where the complete request body is flushed, `request_send_timeout` expires earlier, and the upstream response arrives later within `response_header_timeout`.
+
+### Validation
+- 136/136 application tests in debug and release; 198/198 vendored russh tests.
+- Clippy with warnings denied, formatting, dependency audit, debug/release builds, signal-shutdown tests, and the complete OpenSSH integration suite passed.
+- This is a focused reliability patch; it does not change configuration keys or default timeout values.
+
 ## [0.0.9] — SSH lifecycle and proxy architecture hardening (2026-12-02)
 
 ### Reliability and lifecycle
