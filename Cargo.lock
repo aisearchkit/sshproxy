@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "sshproxy"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "addr",
  "arc-swap",

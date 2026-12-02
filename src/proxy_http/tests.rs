@@ -246,7 +246,7 @@ mod connect_e2e_tests {
   }
 
   #[tokio::test]
-  async fn client_header_timeout_closes_an_incomplete_request() {
+  async fn client_header_timeout_closes_an_incomplete_request_without_upstream_work() {
     let connector = Arc::new(TestConnector::failing(ConnectError::NoSession {
       waited: Duration::ZERO,
     }));
