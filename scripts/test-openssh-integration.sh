@@ -228,6 +228,26 @@ grep -q 'SSH private key has insecure permissions' "$work/insecure-key-permissio
 }
 echo "PASS: insecure SSH private-key permissions rejected before session startup"
 
+# A separately configured ProxyJump identity must receive the same permission
+# validation as the target identity (the target key remains secure in this case).
+ssh-keygen -q -t ed25519 -N '' -f "$work/jump_client_key"
+jump_permission_config="$work/jump-key-permissions.yml"
+write_config "$jump_permission_config" "$client_key" "$work/host_key_2.pub" "$ssh_port_2" yes
+sed -i "/^  jump:/a\    identity_file: ${work}/jump_client_key" "$jump_permission_config"
+chmod 644 "$work/jump_client_key"
+set +e
+"$binary" -c "$jump_permission_config" --no-ui --log-format systemd >"$work/insecure-jump-key-permissions.log" 2>&1
+jump_key_status=$?
+set -e
+chmod 600 "$work/jump_client_key"
+[[ "$jump_key_status" == 3 ]] || { cat "$work/insecure-jump-key-permissions.log" >&2; echo "insecure jump-host key permissions should exit 3, got $jump_key_status" >&2; exit 1; }
+grep -q 'SSH identity file for the jump host.*insecure permissions' "$work/insecure-jump-key-permissions.log" || {
+  cat "$work/insecure-jump-key-permissions.log" >&2
+  echo "insecure jump-host key permissions did not produce the expected diagnostic" >&2
+  exit 1
+}
+echo "PASS: insecure ProxyJump identity permissions rejected before session startup"
+
 assert_remote_bind_rejected() {
   local name="$1" path="$2" status
   local log_path="$work/listener-${name}.log"

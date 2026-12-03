@@ -372,6 +372,10 @@ async fn main_with_result() -> Result<(), ExitCode> {
         .identity_file
         .as_deref()
         .unwrap_or(config.ssh.identity_file.as_path());
+      validate_private_key_permissions(key_path).map_err(|error| {
+        eprintln!("SSH identity file for the jump host `{}`: {error}", key_path.display());
+        ExitCode::from(3)
+      })?;
       let client_key = task::block_in_place(|| SSHPrivateKey::read_openssh_file(key_path)).map_err(|e| {
         eprintln!(
           "Failed to open SSH identity file for the jump host `{}`: {e}",
