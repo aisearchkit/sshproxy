@@ -205,6 +205,47 @@ s.close()
 PY
 }
 
+# Unauthenticated proxy and metrics listeners must not start on non-loopback
+# addresses unless the operator explicitly opts in. Exercise the actual process
+# startup path for HTTP, SOCKS5 and metrics separately (not just config parsing).
+security_base="$work/listener-security-base.yml"
+write_config "$security_base" "$client_key" "$work/host_key_1.pub" "$ssh_port_1" no
+assert_remote_bind_rejected() {
+  local name="$1" path="$2" status
+  local log_path="$work/listener-${name}.log"
+  set +e
+  "$binary" -c "$path" --no-ui --log-format systemd >"$log_path" 2>&1
+  status=$?
+  set -e
+  [[ "$status" == 3 ]] || { cat "$log_path" >&2; echo "$name remote bind should exit 3, got $status" >&2; exit 1; }
+  grep -q 'bound to a non-loopback address' "$log_path" || { cat "$log_path" >&2; echo "$name remote bind did not report the safety guard" >&2; exit 1; }
+  echo "PASS: unauthenticated remote $name listener rejected before SSH session startup"
+}
+remote_socks_config="$work/remote-socks.yml"
+sed 's/listen: 127.0.0.1:[0-9][0-9]*/listen: 0.0.0.0:0/' "$security_base" >"$remote_socks_config"
+assert_remote_bind_rejected SOCKS5 "$remote_socks_config"
+remote_http_config="$work/remote-http.yml"
+sed -e 's/^  socks5:/  http:/' -e 's/listen: 127.0.0.1:[0-9][0-9]*/listen: 0.0.0.0:0/' "$security_base" >"$remote_http_config"
+assert_remote_bind_rejected HTTP "$remote_http_config"
+remote_metrics_config="$work/remote-metrics.yml"
+cat "$security_base" >"$remote_metrics_config"
+printf '\nmetrics:\n  listen: 0.0.0.0:0\n' >>"$remote_metrics_config"
+assert_remote_bind_rejected metrics "$remote_metrics_config"
+remote_opt_in_config="$work/remote-opt-in.yml"
+sed -e '/^proxy:/a\  allow_unauthenticated_remote: true' \
+  -e 's/listen: 127.0.0.1:[0-9][0-9]*/listen: 0.0.0.0:0/' \
+  "$security_base" >"$remote_opt_in_config"
+remote_opt_in_log="$work/remote-opt-in.log"
+RUST_LOG=debug "$binary" -c "$remote_opt_in_config" --no-ui --log-format systemd >"$remote_opt_in_log" 2>&1 & proxy_pid=$!
+wait_log "$remote_opt_in_log" 'Established SSH session #1' 'explicitly opted-in remote listener'
+grep -q 'SOCKS5 proxy is exposed on a non-loopback address without client authentication' "$remote_opt_in_log" || {
+  cat "$remote_opt_in_log" >&2
+  echo "explicit remote listener opt-in did not emit its exposure warning" >&2
+  exit 1
+}
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+echo "PASS: explicit remote-listener opt-in is accepted and emits the firewall warning"
+
 # Direct SSH authentication, pinned host key and an end-to-end SOCKS5 tunnel.
 config="$work/direct.yml"; log="$work/direct.log"
 write_config "$config" "$client_key" "$work/host_key_1.pub" "$ssh_port_1" no

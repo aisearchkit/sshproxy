@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Listener exposure safety regression coverage
+- Add process-level OpenSSH integration checks proving unauthenticated remote HTTP, SOCKS5 and metrics listeners exit with the safety error unless `allow_unauthenticated_remote` is explicitly enabled; verify the opt-in path starts and emits its firewall warning.
+
 ### SSH channel-open panic recovery
 - Do not return a failed channel-open result to the connector until the panic supervisor has completed its fail-closed disconnect request. This prevents the caller from racing into another open on the same SSH Session generation while teardown is still being initiated; panic failures now follow the normal replacement-Session retry path.
 - Add a fault-injection regression proving the panic completion signal is published only after the fail-closed action finishes.
