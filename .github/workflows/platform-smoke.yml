@@ -1,0 +1,57 @@
+name: Native platform smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native-runtime:
+    name: ${{ matrix.target }} native runtime
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            executable: sshproxy
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            executable: sshproxy
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            executable: sshproxy
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            executable: sshproxy
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: sshproxy.exe
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: native-${{ matrix.target }}
+
+      - name: Build native release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify native runtime, listeners, health endpoints and graceful shutdown
+        shell: bash
+        run: python3 scripts/native_runtime_smoke.py "target/${{ matrix.target }}/release/${{ matrix.executable }}"

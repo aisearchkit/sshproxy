@@ -65,6 +65,14 @@ saturated, dropped log-line counts are reported at shutdown. `--log-file` can al
 used with the interactive UI or `--log-format systemd`. The `--noui` spelling is accepted
 as an alias for `--no-ui`.
 
+## Deployment and rollback
+
+Linux/systemd operators can use the transactional upgrade/rollback helper and native
+platform smoke test documented in [deploy/OPERATIONS.md](deploy/OPERATIONS.md). The
+upgrade helper verifies release checksums, snapshots the deployed binary and config,
+atomically replaces the executable, checks liveness/readiness, and automatically restores
+the previous deployment if verification fails.
+
 ## Verifying release downloads
 
 After downloading the platform archive and its `.sha256` sidecar, verify them with:

@@ -62,6 +62,9 @@ jobs:
       - name: Verify release checksum tooling
         run: python3 scripts/test-release-checksums.py
 
+      - name: Verify transactional deployment and rollback tooling
+        run: python3 scripts/test-deploy-systemd.py
+
       - name: Validate integration harness syntax
         run: |
           bash -n scripts/*.sh
