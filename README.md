@@ -65,6 +65,16 @@ saturated, dropped log-line counts are reported at shutdown. `--log-file` can al
 used with the interactive UI or `--log-format systemd`. The `--noui` spelling is accepted
 as an alias for `--no-ui`.
 
+## Verifying release downloads
+
+After downloading the platform archive and its `.sha256` sidecar, verify them with:
+
+```bash
+python3 scripts/verify_release_checksums.py ./downloads
+```
+
+The verifier checks every `.tar.gz`/`.zip` archive in the directory and fails if an archive is missing a sidecar, a sidecar has no matching archive, or any digest differs.
+
 ## Documentation
 
 - [Changelog](CHANGELOG.md)

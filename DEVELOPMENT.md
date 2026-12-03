@@ -76,7 +76,11 @@ The ordinary Handle queue and inbound channel-data queue are distinct. Channel w
 The `Connector` trait is the seam between the protocol adapters and SSH. Tests should use deterministic fake connectors rather than requiring a live SSH server.
 
 On Unix, startup rejects SSH private-key files with any group/other permission bits before parsing or connecting; owner-readable `0400` and owner read/write `0600` are accepted. The setup wizard stages generated config in a unique `create_new` file with mode `0600`, syncs it, then renames it into place. Existing config files that are group/other-readable remain usable but produce a warning because they disclose SSH endpoint/account metadata. Windows relies on restrictive filesystem ACLs.
+
 Third-party GitHub Actions in `.github/workflows/` must be pinned to full immutable commit SHAs, with the human-readable release/tag retained in an inline comment. `scripts/check-workflow-action-pins.sh` enforces this in CI. Checkout steps must set `persist-credentials: false` unless a documented workflow operation genuinely needs Git credentials.
+
+Release archive SHA-256 sidecars are verified before upload by `scripts/verify_release_checksums.py`. After downloading a release, verify every archive with `python3 scripts/verify_release_checksums.py <download-directory>`; CI unit tests cover matching, modified, missing and orphaned sidecars. Native release jobs execute `--version` and `--help` when the runner architecture matches the target; cross-architecture builds remain compile-only.
+
 Never log HTTP request/response headers, bodies, raw paths or query strings. In particular, `Proxy-Authorization` is hop-by-hop and must be stripped before forwarding; end-to-end `Authorization` and `Cookie` values may be forwarded but must not enter diagnostics. Do not include private-key file contents in parser/authentication errors. The OpenSSH integration suite uses canary values to guard these invariants.
 
 ## Protocol regression requirements
