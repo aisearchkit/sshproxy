@@ -88,6 +88,43 @@ mod production_safety_tests {
     }
   }
 
+  #[cfg(unix)]
+  #[test]
+  fn config_permissions_warn_when_readable_by_group_or_other() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("sshproxy-config-perms-{}-{unique}", std::process::id()));
+    std::fs::write(&path, "proxy: {}\n").unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(config_permissions_warning(&path).is_none());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(config_permissions_warning(&path).unwrap().contains("chmod 600"));
+    std::fs::remove_file(path).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn ssh_private_key_permissions_reject_group_or_other_access() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("sshproxy-key-perms-{}-{unique}", std::process::id()));
+    std::fs::write(&path, b"not a real key; only file metadata is inspected").unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(validate_private_key_permissions(&path).is_ok());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(validate_private_key_permissions(&path).is_ok());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let error = validate_private_key_permissions(&path).unwrap_err();
+    assert!(error.contains("chmod 600"));
+    std::fs::remove_file(path).unwrap();
+  }
+
   #[test]
   fn default_connection_and_buffer_limits_fit_the_memory_budget() {
     assert!(buffer_budget_within_limit(1024, 32 * 1024));
