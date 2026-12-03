@@ -12,18 +12,18 @@ alone are not evidence that a runtime property has been validated.
 - **Blocked** — validation needs an external environment, credentials, or operator action.
 - **Open** — not yet implemented or tested.
 
-Last reviewed: 2026-12-03. Reviewed revision: SSH channel-open panic supervision and real fault injection (PR #28), followed by process-level remote-listener exposure checks (current PR).
+Last reviewed: 2026-12-03. Reviewed revision: SSH channel-open panic supervision and real fault injection (PR #28), remote-listener exposure checks (PR #29), and Unix credential/config permission hardening (current branch).
 
 ## P0 — Security
 
 | Item | Status | Acceptance evidence / next action |
 |---|---|---|
 | SSH host-key pinning for target and jump host | Verified | Startup requires both public-key pin files; `ClientHandler::check_server_key` compares presented key material with the configured pin. Keep mismatch and missing-pin regression tests. |
-| Safe listener defaults | Verified (local; CI pending) | Loopback is the documented default and non-loopback HTTP, SOCKS5 and metrics binds require explicit `allow_unauthenticated_remote: true`. The OpenSSH integration harness now launches the real process with each listener independently bound to `0.0.0.0:0`, verifies exit code 3 and the safety diagnostic, and proves rejection occurs before SSH session startup. Remote opt-in remains an operator firewall responsibility. |
+| Safe listener defaults | Verified (local; CI pending) | Loopback is the documented default and non-loopback HTTP, SOCKS5 and metrics binds require explicit `allow_unauthenticated_remote: true`. The OpenSSH integration harness launches the real process with each listener independently bound to `0.0.0.0:0`, verifies exit code 3 and the safety diagnostic, and proves rejection occurs before SSH session startup. CI run for PR #29 passed. Remote opt-in remains an operator firewall responsibility. |
 | Secret handling and log redaction | Partial | The real OpenSSH authentication-failure integration test verifies private-key material is absent from sshproxy logs. A broader systematic review of every error/debug path and automated redaction coverage for all credential-bearing inputs remains outstanding. |
 | Dependency vulnerability audit | Verified (with scoped exception) | `cargo audit --json` reports no known vulnerabilities. `RUSTSEC-2026-0543` is an **unmaintained** notice for `chrono`, not a known vulnerability; its only lockfile path is `russh-util -> chrono` under `cfg(target_arch = "wasm32")`. `scripts/check-dependency-audit.sh` parses the full report, allows only that exact notice, and checks all seven native release target graphs for absence of chrono. Re-evaluate whenever russh-util changes; this is not a vulnerability waiver. |
 | Supply-chain action pinning | Partial | Dependabot weekly update checks now cover Cargo and GitHub Actions. Pin third-party GitHub Actions to reviewed immutable commit SHAs and retain readable version comments. |
-| Configuration and filesystem permissions | Open | Verify config/private-key file permission guidance and behavior on Unix; never copy keys into release packages or logs. |
+| Configuration and filesystem permissions | Verified (local; CI pending) | Unix startup rejects SSH private-key files with group/other permissions before SSH startup and accepts owner-only 0400/0600. The init wizard atomically writes generated config with mode 0600; manually maintained group/other-readable config files emit a chmod 600 warning. Unit tests and the real OpenSSH process harness cover these behaviors. Windows requires restrictive NTFS ACLs and is not covered by the Unix mode-bit checks. |
 
 ## P0 — Failure recovery and lifecycle
 

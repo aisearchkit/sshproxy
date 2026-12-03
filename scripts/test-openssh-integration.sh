@@ -163,6 +163,7 @@ CONFIG
     server_public_key_file: ${work}/host_key_1.pub
 CONFIG
   fi
+  chmod 600 "$path"
 }
 
 wait_log() {
@@ -210,6 +211,23 @@ PY
 # startup path for HTTP, SOCKS5 and metrics separately (not just config parsing).
 security_base="$work/listener-security-base.yml"
 write_config "$security_base" "$client_key" "$work/host_key_1.pub" "$ssh_port_1" no
+
+# Unix private keys with group/other permissions must be rejected before any SSH
+# session is started, even when the test process runs as root.
+chmod 644 "$client_key"
+set +e
+"$binary" -c "$security_base" --no-ui --log-format systemd >"$work/insecure-key-permissions.log" 2>&1
+key_status=$?
+set -e
+chmod 600 "$client_key"
+[[ "$key_status" == 3 ]] || { cat "$work/insecure-key-permissions.log" >&2; echo "insecure private-key permissions should exit 3, got $key_status" >&2; exit 1; }
+grep -q 'SSH private key has insecure permissions' "$work/insecure-key-permissions.log" || {
+  cat "$work/insecure-key-permissions.log" >&2
+  echo "insecure private-key permissions did not produce the expected diagnostic" >&2
+  exit 1
+}
+echo "PASS: insecure SSH private-key permissions rejected before session startup"
+
 assert_remote_bind_rejected() {
   local name="$1" path="$2" status
   local log_path="$work/listener-${name}.log"

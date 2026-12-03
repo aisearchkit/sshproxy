@@ -151,6 +151,68 @@ fn render_config(i: &ConfigInputs) -> String {
   out
 }
 
+/// Install a generated config atomically with owner-only permissions on Unix.
+/// The create_new temporary file avoids following a pre-existing symlink at the
+/// staging path; rename then replaces the confirmed-overwrite destination.
+fn write_config_file(path: &Path, contents: &str) -> Result<(), String> {
+  use std::fs::OpenOptions;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+  let file_name = path
+    .file_name()
+    .ok_or_else(|| format!("Invalid config path: {}", path.display()))?;
+  let mut temp_path = None;
+  let mut temp_file = None;
+  for _ in 0..32 {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let candidate = path.with_file_name(format!(
+      ".{}.{}.{}.tmp",
+      file_name.to_string_lossy(),
+      std::process::id(),
+      id
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      options.mode(0o600);
+    }
+    match options.open(&candidate) {
+      Ok(file) => {
+        temp_path = Some(candidate);
+        temp_file = Some(file);
+        break;
+      }
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(error) => return Err(format!("Failed to create config staging file: {error}")),
+    }
+  }
+  let temp_path = temp_path.ok_or_else(|| "Could not allocate a unique config staging file".to_owned())?;
+  let mut temp_file = temp_file.expect("staging path and file are created together");
+  let write_result = (|| -> std::io::Result<()> {
+    temp_file.write_all(contents.as_bytes())?;
+    temp_file.sync_all()?;
+    drop(temp_file);
+    std::fs::rename(&temp_path, path)
+  })();
+  if let Err(error) = write_result {
+    // Windows cannot atomically replace an existing destination with rename.
+    #[cfg(windows)]
+    if path.exists() {
+      std::fs::remove_file(path)
+        .map_err(|remove_error| format!("Failed to replace config file {}: {remove_error}", path.display()))?;
+      std::fs::rename(&temp_path, path)
+        .map_err(|rename_error| format!("Failed to install config file {}: {rename_error}", path.display()))?;
+      return Ok(());
+    }
+    let _ = std::fs::remove_file(&temp_path);
+    return Err(format!("Failed to install config file {}: {error}", path.display()));
+  }
+  Ok(())
+}
+
 pub async fn run() -> Result<(), String> {
   println!("sshproxy init -- answer a few questions to generate a config file.");
   println!("Press enter to accept the default shown in [brackets].\n");
@@ -243,26 +305,7 @@ pub async fn run() -> Result<(), String> {
   {
     std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config directory {parent:?}: {e}"))?;
   }
-  let temp_path = config_path_ref.with_extension("yml.tmp");
-  std::fs::write(&temp_path, render_config(&config))
-    .map_err(|e| format!("Failed to write {}: {e}", temp_path.display()))?;
-  if let Err(error) = std::fs::rename(&temp_path, config_path_ref) {
-    // Windows does not replace an existing destination with rename; keep the
-    // staged write and retry after removing the confirmed-overwrite target.
-    if config_path_ref.exists() {
-      std::fs::remove_file(config_path_ref).map_err(|remove_error| {
-        let _ = std::fs::remove_file(&temp_path);
-        format!("Failed to replace {config_path}: {remove_error}")
-      })?;
-      if let Err(rename_error) = std::fs::rename(&temp_path, config_path_ref) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(format!("Failed to install config file {config_path}: {rename_error}"));
-      }
-    } else {
-      let _ = std::fs::remove_file(&temp_path);
-      return Err(format!("Failed to install config file {config_path}: {error}"));
-    }
-  }
+  write_config_file(config_path_ref, &render_config(&config))?;
 
   println!("\nWrote {config_path}. Try it with:\n  sshproxy -c {config_path}");
   Ok(())
@@ -294,5 +337,30 @@ mod tests {
     assert_eq!(parsed.proxy.socks5.unwrap().listen_addr.to_string(), "127.0.0.1:3080");
     assert_eq!(parsed.proxy.max_connections, None);
     assert!(!parsed.proxy.allow_unauthenticated_remote);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn generated_config_is_owner_only_and_atomically_replaces_existing_file() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("sshproxy-init-test-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("config.yml");
+    std::fs::write(&path, "old config\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    write_config_file(&path, "new config\n").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new config\n");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+      std::fs::read_dir(&directory).unwrap().count(),
+      1,
+      "temporary file must be renamed away"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
   }
 }

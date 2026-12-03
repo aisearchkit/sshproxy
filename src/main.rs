@@ -58,6 +58,52 @@ async fn main() -> ExitCode {
 
 const MAX_TUNNEL_BUFFER_BUDGET: usize = 512 * 1024 * 1024;
 
+/// SSH private keys must not be readable or writable by group/other users.
+/// Match OpenSSH's strict private-key permission policy on Unix. Other platforms
+/// rely on their native ACL model and leave this check to the OS administrator.
+#[cfg(unix)]
+fn validate_private_key_permissions(path: &std::path::Path) -> Result<(), String> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let metadata = std::fs::metadata(path).map_err(|error| format!("cannot inspect permissions: {error}"))?;
+  let mode = metadata.permissions().mode();
+  if mode & 0o077 != 0 {
+    return Err(format!(
+      "SSH private key has insecure permissions ({:04o}); remove all group/other permissions with `chmod 600 {}`",
+      mode & 0o7777,
+      path.display()
+    ));
+  }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_key_permissions(_path: &std::path::Path) -> Result<(), String> {
+  Ok(())
+}
+
+/// Config files contain SSH endpoints, account names and key paths. They are not
+/// private keys, so permissive modes are a warning rather than a startup blocker.
+#[cfg(unix)]
+fn config_permissions_warning(path: &std::path::Path) -> Option<String> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let metadata = std::fs::metadata(path).ok()?;
+  let mode = metadata.permissions().mode();
+  (mode & 0o077 != 0).then(|| {
+    format!(
+      "config file permissions are {:04o}; consider `chmod 600 {}` because it contains SSH endpoint and account metadata",
+      mode & 0o7777,
+      path.display()
+    )
+  })
+}
+
+#[cfg(not(unix))]
+fn config_permissions_warning(_path: &std::path::Path) -> Option<String> {
+  None
+}
+
 /// Checks the worst-case pair of per-direction copy buffers for every accepted client.
 /// Overflow is rejected rather than wrapping into an apparently safe budget.
 fn buffer_budget_within_limit(max_connections: usize, buffer_size: usize) -> bool {
@@ -74,6 +120,10 @@ async fn main_with_result() -> Result<(), ExitCode> {
     eprintln!("Failed to open config file `{path}`: {e}");
     ExitCode::from(3)
   })?;
+
+  if let Some(warning) = config_permissions_warning(args.config_path.as_path()) {
+    eprintln!("Warning: {warning}");
+  }
 
   // Resolve every proxy default once at the configuration boundary. Runtime code
   // receives complete settings and never repeats fallback logic.
@@ -93,6 +143,10 @@ async fn main_with_result() -> Result<(), ExitCode> {
     return Err(ExitCode::from(3));
   }
 
+  validate_private_key_permissions(config.ssh.identity_file.as_path()).map_err(|error| {
+    eprintln!("SSH identity file `{}`: {error}", config.ssh.identity_file.display());
+    ExitCode::from(3)
+  })?;
   let ssh_client_key = task::block_in_place(|| SSHPrivateKey::read_openssh_file(config.ssh.identity_file.as_path()))
     .map_err(|e| {
       let path = config.ssh.identity_file.as_path().to_string_lossy();

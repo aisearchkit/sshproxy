@@ -31,6 +31,7 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 ## Production defaults
 
 - SSH server host-key verification is required for both the target and an optional jump host.
+- On Unix, SSH private-key files must not grant group/other access; sshproxy rejects insecure modes before opening the SSH session. Use `chmod 600 ~/.ssh/id_ed25519` (or `chmod 400` for a read-only key). The `sshproxy init` wizard writes generated config files atomically with mode `0600`; manually maintained config files with group/other access produce a startup warning. On Windows, protect config and key files with restrictive NTFS ACLs.
 - Proxy and metrics listeners bind to loopback by default. Binding any unauthenticated listener to a non-loopback address is rejected unless `proxy.allow_unauthenticated_remote: true` is explicitly set. There is no built-in client authentication; only enable remote binding behind a restrictive firewall or private network.
 - HTTP/SOCKS5 share a bounded concurrency limit (default 1024). Buffer memory is bounded to 512 MiB based on the configured connection limit and per-direction copy buffer.
 - HTTP request headers have a 30-second client-read deadline and a 64 KiB size limit; forwarding the complete request (headers and body) has a 60-second send deadline, followed by a separate 10-second upstream response-header deadline. There is no upstream-handshake timer because Hyper's HTTP/1 handshake is local setup, not network I/O.
