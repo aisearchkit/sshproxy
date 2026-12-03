@@ -12,6 +12,8 @@ for command in systemctl systemd-analyze sshd ssh-keygen python3 curl sha256sum 
   command -v "$command" >/dev/null || { echo "missing required command: $command" >&2; exit 1; }
 done
 [[ -x "$binary_source" ]] || { echo "release binary not found; run cargo build --release first" >&2; exit 1; }
+release_version="$("$binary_source" --version | awk '{print $2}')"
+case "$(uname -m)" in x86_64) release_target=x86_64-unknown-linux-gnu ;; aarch64) release_target=aarch64-unknown-linux-gnu ;; *) echo "unsupported live-test architecture: $(uname -m)" >&2; exit 1 ;; esac
 [[ "$(cat /proc/1/comm)" == systemd ]] || { echo "PID 1 is not systemd" >&2; exit 1; }
 
 id="$$"
@@ -215,24 +217,24 @@ real_binary="${install_dir}/sshproxy.real"
 install -m 0755 "$binary_source" "$real_binary"
 make_archive() {
   local kind="$1"
-  local staging="${work}/${kind}/sshproxy-v0.0.11"
+  local staging="${work}/${kind}/sshproxy-v${release_version}"
   mkdir -p "$staging"
   if [[ "$kind" == good ]]; then
     cat >"$staging/sshproxy" <<WRAPPER
 #!/usr/bin/env bash
-if [[ \${1:-} == --version ]]; then echo 'sshproxy 0.0.11'; exit 0; fi
+if [[ \${1:-} == --version ]]; then echo 'sshproxy ${release_version}'; exit 0; fi
 exec '${real_binary}' "\$@"
 WRAPPER
   else
-    cat >"$staging/sshproxy" <<'WRAPPER'
+    cat >"$staging/sshproxy" <<WRAPPER
 #!/usr/bin/env bash
-if [[ ${1:-} == --version ]]; then echo 'sshproxy 0.0.11'; exit 0; fi
+if [[ \${1:-} == --version ]]; then echo 'sshproxy ${release_version}'; exit 0; fi
 echo 'injected startup failure' >&2
 exit 42
 WRAPPER
   fi
   chmod 0755 "$staging/sshproxy"
-  local archive="${work}/${kind}/sshproxy-v0.0.11-x86_64-unknown-linux-gnu.tar.gz"
+  local archive="${work}/${kind}/sshproxy-v${release_version}-${release_target}.tar.gz"
   tar -czf "$archive" -C "$(dirname "$staging")" "$(basename "$staging")"
   sha256sum "$archive" | sed "s#  .*#  $(basename "$archive")#" >"${archive}.sha256"
   printf '%s' "$archive"

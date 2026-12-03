@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.0.12] — deployment safety, lifecycle recovery and platform validation (2026-12-03)
 
 ### Upgrade, rollback and native platform validation
 - Add a Linux/systemd transactional deployment helper with adjacent SHA-256 verification, safe archive extraction, binary/config snapshots, atomic executable replacement, liveness/readiness checks, automatic rollback and explicit snapshot rollback.
