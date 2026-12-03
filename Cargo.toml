@@ -4,6 +4,12 @@ version = "0.0.11"
 edition = "2024"
 description = "An SSH-tunneled HTTP/SOCKS5 forward proxy, like `ssh -D` but with plain HTTP and CONNECT support and better reconnection behaviour."
 
+[features]
+default = []
+# Enables a one-shot panic after a real SSH channel has been opened. Used only by
+# the OpenSSH fault-injection integration test; never enabled in release builds.
+test-fault-injection = []
+
 [dependencies]
 
 # Command-line argument parser with derive macro support
