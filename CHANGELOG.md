@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### CI supply-chain hardening
+- Pin every third-party GitHub Action to a reviewed immutable 40-character commit SHA, disable persisted checkout credentials, and add a CI guard against mutable action references.
+
 ### SSH credential and config file permissions
 - Reject Unix SSH private-key files for both target and separately configured jump-host identities when group/other permissions are present; owner-only `0400` and `0600` modes remain accepted.
 - Warn when a manually maintained config file is readable by group/other users, and make `sshproxy init` atomically install generated configs with owner-only `0600` permissions using a unique `create_new` staging file.
