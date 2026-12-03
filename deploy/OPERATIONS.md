@@ -119,32 +119,83 @@ liveness/readiness/metrics, checks the configured FD and stop-timeout limits, an
 through systemd. It skips the runtime portion when PID 1 is not systemd, but still verifies
 unit syntax.
 
-## Upgrade and rollback
+## Upgrade and rollback (automated, Linux/systemd)
 
-1. Record the currently deployed version, release tag, binary SHA-256, config backup location,
-   and the last known-good service state.
-2. Download the intended release archive and its `.sha256` sidecar from the official GitHub
-   release. Verify the archive before extracting or installing it (the sidecar filename and
-   archive filename must match exactly):
+The repository includes `scripts/deploy-systemd.sh` for a transactional Linux/systemd
+upgrade. It verifies the selected service's `ExecStart` references the supplied binary/config,
+requires an already-active service and explicit liveness/readiness URLs; do not run it against a service whose metrics listener is disabled. Download the
+archive and its adjacent `.sha256` sidecar from the same official GitHub release, then run:
 
-   ```sh
-   sha256sum -c sshproxy-<version>-<target>.tar.gz.sha256
-   ```
+```sh
+python3 scripts/verify_release_checksums.py ./downloads
+sudo scripts/deploy-systemd.sh upgrade \
+  --archive ./downloads/sshproxy-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --config /etc/sshproxy/config.yml \
+  --health-url http://127.0.0.1:9090/healthz \
+  --ready-url http://127.0.0.1:9090/readyz \
+  --smoke-script /usr/local/libexec/sshproxy-e2e-smoke.sh
+```
 
-3. Back up the current binary and configuration. Review `CHANGELOG.md` for breaking config or
-   service-name changes before replacing anything.
-4. Install the new binary atomically (write to a temporary file on the same filesystem, then
-   rename it), run `sshproxy --version`, and restart the service.
-5. Verify `systemctl is-active sshproxy`, `/healthz`, `/readyz`, `/metrics`, a real HTTP CONNECT
-   request and a SOCKS5 request. Watch SSH reconnects and tunnel failure counters during the
-   observation window.
-6. If verification fails, stop the service, restore the previous binary and its matching
-   configuration backup, restart, and repeat the same checks. Preserve failed-version logs
-   for diagnosis; do not delete the known-good artifact until the rollback window closes.
+The script re-verifies the adjacent checksum sidecar, rejects unsafe archive paths and
+links, checks that the archive name matches the embedded binary version, snapshots the
+current binary and exact config metadata under `/var/backups/sshproxy/`, installs the new
+binary using a same-filesystem atomic rename, restarts systemd, and waits up to 30 seconds
+for both endpoints and `systemctl is-active`. If supplied, the executable `--smoke-script`
+runs after health/readiness checks with `SSHPROXY_BINARY`, `SSHPROXY_CONFIG`,
+`SSHPROXY_SERVICE` and `SSHPROXY_ACTION` environment variables; use it for a real HTTP
+CONNECT and SOCKS5 echo through the configured SSH path. A failed restart, health/readiness
+check or E2E smoke automatically restores the snapshot and starts the previous version. The
+smoke script has a 60-second default timeout (override with `SSHPROXY_SMOKE_TIMEOUT_SECONDS`).
+It never edits the configuration during upgrade; the config copy is retained so a rollback can restore the
+exact known-good binary/config pair. Record the printed snapshot path with the change ticket.
 
-Do not roll forward or roll back by moving a mutable `latest` pointer. Pin deployments to a
-specific release version and verified checksum. Practice the rollback procedure on a disposable
-host before relying on it during an incident.
+To explicitly roll back to a prior snapshot:
+
+```sh
+sudo scripts/deploy-systemd.sh rollback \
+  --backup-dir /var/backups/sshproxy/upgrade-<timestamp>.<suffix> \
+  --config /etc/sshproxy/config.yml \
+  --health-url http://127.0.0.1:9090/healthz \
+  --ready-url http://127.0.0.1:9090/readyz \
+  --smoke-script /usr/local/libexec/sshproxy-e2e-smoke.sh
+```
+
+Explicit rollback first snapshots the current deployment as a safety copy. If the selected
+rollback target fails readiness, the script restores that pre-rollback deployment instead.
+Keep snapshots until the observation window and change approval are complete. The helper
+supports Linux/systemd only, with x86_64 GNU and aarch64 GNU release archives; macOS and
+Windows deployments require their own service manager and installation/rollback procedure. It does not replace an end-to-end HTTP CONNECT and
+SOCKS5 check against the real SSH destination after deployment.
+
+Exercise the transaction logic without touching a real systemd service using:
+
+```sh
+python3 scripts/test-deploy-systemd.py
+```
+
+This test uses isolated `systemctl`/`curl` shims and an injected E2E smoke command. It verifies
+successful upgrade, explicit rollback, checksum and sidecar-name rejection, unsafe archive
+rejection, snapshot integrity, and automatic restoration after failed restart, readiness and
+E2E smoke checks. Before
+production use, still rehearse the helper on a disposable Linux VM with the actual unit,
+permissions, config, metrics endpoints and SSH path.
+
+## Native runtime smoke tests
+
+The release and PR workflows execute `scripts/native_runtime_smoke.py` on native Linux
+x86_64/ARM64, macOS Intel/ARM64 and Windows x86_64 runners. The test checks executable
+version/help, rejects malformed config, creates temporary SSH test keys, starts the actual
+binary with loopback HTTP/SOCKS5/metrics listeners, checks the SOCKS5 greeting, HTTP CONNECT error mapping and metrics
+health/readiness endpoints, and verifies the platform's graceful-stop signal. Linux musl targets are cross-compiled and build-only; they are not reported as runtime-tested. Run the
+same smoke locally with:
+
+```sh
+python3 scripts/native_runtime_smoke.py ./target/release/sshproxy
+```
+
+This is a startup/protocol/health/shutdown smoke with an intentionally unavailable SSH
+endpoint. It is not a substitute for the real OpenSSH end-to-end integration suite or a
+production network test.
 
 
 ## Sustained SOCKS5 soak and SLO characterization

@@ -28,16 +28,27 @@ cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-f
 cargo test --release --all-targets --all-features --locked
 scripts/check-dependency-audit.sh
 cargo build --locked
+python3 scripts/test-release-checksums.py
+python3 scripts/test-deploy-systemd.py
+scripts/check-workflow-action-pins.sh
 scripts/test-signal-shutdown.sh
 scripts/test-openssh-integration.sh  # Linux with openssh-server installed; includes 1024/2048 concurrent real SSH tunnels
 git diff --check
 ```
 
-For a release-sensitive change, also run:
+For release/deployment-sensitive changes, also run:
 
 ```sh
 cargo build --release --locked
+python3 scripts/native_runtime_smoke.py ./target/release/sshproxy
 ```
+
+The native runtime smoke is portable across Linux, macOS and Windows when invoked with the
+native binary; it requires Python 3 and `ssh-keygen`. GitHub Actions runs it on native Linux
+x86_64/ARM64, macOS Intel/ARM64 and Windows x86_64 (including Ctrl+Break shutdown). `scripts/deploy-systemd.sh` provides transactional
+upgrade/rollback for Linux systemd hosts; its failure paths are tested with isolated command
+shims by `scripts/test-deploy-systemd.py`. A real disposable-VM rehearsal remains required
+before production use.
 
 The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the documented `chrono` unmaintained notice while asserting that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, target/jump host-key mismatch, and invalid client keys. It first runs `scripts/test-channel-open-under-load.py` against the same real SSH session: an idle baseline, one sustained bidirectional bulk channel, multiple simultaneous bulk channels, and a deliberately non-reading destination that forces TCP backpressure on an established channel before new channel-open probes are issued. It records open latency P50/P95/P99/max, success/failure counts, verified payload volume and regression against idle; the integration harness enforces bounded latency ceilings. It then holds 1024 and 2048 concurrent real SSH tunnels for five seconds, samples peak RSS/FDs, and kills sshd while 32 tunnels are active to verify transport invalidation and reconnect. Process-level tests cover SIGINT/SIGTERM, server-initiated closure of idle HTTP keep-alive and metrics connections, real HTTP CONNECT and SOCKS5 tunnel drain, the hard 30-second forced-exit boundary, and low-`RLIMIT_NOFILE` accept recovery. The OpenSSH integration suite also delays a server-side direct-tcpip TCP connect beyond the caller deadline, then verifies a late channel confirmation is closed without killing the SSH Session. CI also validates and runs a real systemd service smoke (when PID 1 is systemd), parses Prometheus rules with `promtool`, and sends a firing alert through Prometheus/Alertmanager to a local webhook. `scripts/soak-socks5.py` provides a sustained bidirectional soak/report for production-equivalent hosts; only a short harness smoke runs in CI, not a production SLO soak. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for systemd, monitoring, rollback and load-test procedures.
 
@@ -79,7 +90,7 @@ On Unix, startup rejects SSH private-key files with any group/other permission b
 
 Third-party GitHub Actions in `.github/workflows/` must be pinned to full immutable commit SHAs, with the human-readable release/tag retained in an inline comment. `scripts/check-workflow-action-pins.sh` enforces this in CI. Checkout steps must set `persist-credentials: false` unless a documented workflow operation genuinely needs Git credentials.
 
-Release archive SHA-256 sidecars are verified before upload by `scripts/verify_release_checksums.py`. After downloading a release, verify every archive with `python3 scripts/verify_release_checksums.py <download-directory>`; CI unit tests cover matching, modified, missing and orphaned sidecars. Native release jobs execute `--version` and `--help` when the runner architecture matches the target; cross-architecture builds remain compile-only.
+Release archive SHA-256 sidecars are verified before upload by `scripts/verify_release_checksums.py`. After downloading a release, verify every archive with `python3 scripts/verify_release_checksums.py <download-directory>`; CI unit tests cover matching, modified, missing and orphaned sidecars. Native release jobs run the full startup/listener/health/protocol/graceful-stop smoke when the runner architecture matches the target; Linux musl cross-builds remain compile-only.
 
 Never log HTTP request/response headers, bodies, raw paths or query strings. In particular, `Proxy-Authorization` is hop-by-hop and must be stripped before forwarding; end-to-end `Authorization` and `Cookie` values may be forwarded but must not enter diagnostics. Do not include private-key file contents in parser/authentication errors. The OpenSSH integration suite uses canary values to guard these invariants.
 

@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Upgrade, rollback and native platform validation
+- Add a Linux/systemd transactional deployment helper with adjacent SHA-256 verification, safe archive extraction, binary/config snapshots, atomic executable replacement, liveness/readiness checks, automatic rollback and explicit snapshot rollback.
+- Add isolated deployment transaction tests covering successful upgrade, manual rollback, checksum tampering and automatic restoration after health-check failure.
+- Add native runtime smoke coverage for malformed config rejection, HTTP/SOCKS5/metrics listener startup, SOCKS5 greeting, health/readiness/metrics endpoints and graceful shutdown.
+- Run native runtime smoke on Linux GNU x86_64/ARM64, macOS Intel/ARM64 and Windows x86_64; keep Linux musl targets explicitly build-only.
+- Correct the macOS Intel native-target detection and assign its release build to an Intel runner; build Linux ARM64 GNU natively rather than through cross.
+- Handle Windows Ctrl+Break as a graceful shutdown signal so the isolated native smoke process group can exit without signaling its parent.
+
 ### Release artifact verification
 - Verify every generated archive against its SHA-256 sidecar before upload and provide a portable post-download verifier.
 - Add native `--version`/`--help` smoke tests when the release runner architecture matches the target; cross-architecture jobs remain compile-only.

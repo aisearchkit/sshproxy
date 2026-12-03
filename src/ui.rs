@@ -416,9 +416,10 @@ pub async fn run_ticker(ui: Arc<Ui>) {
   }
 }
 
-/// Completes on Ctrl+C (130) or SIGTERM (0). A handled SIGTERM is a clean stop,
-/// which lets systemd distinguish graceful shutdown from an application failure.
-/// Used in both UI and headless modes so listener shutdown is always coordinated.
+/// Completes on Ctrl+C (130) or SIGTERM (0). Windows also handles Ctrl+Break so a
+/// process in its own console process group can be stopped without signaling its parent.
+/// A handled SIGTERM is a clean stop, which lets systemd distinguish graceful shutdown
+/// from an application failure. Used in both UI and headless modes.
 pub async fn wait_for_shutdown() -> u8 {
   #[cfg(unix)]
   {
@@ -434,7 +435,20 @@ pub async fn wait_for_shutdown() -> u8 {
       },
     }
   }
-  #[cfg(not(unix))]
+  #[cfg(windows)]
+  {
+    match tokio::signal::windows::ctrl_break() {
+      Ok(mut ctrl_break) => tokio::select! {
+        r = tokio::signal::ctrl_c() => if r.is_ok() { 130 } else { std::future::pending().await },
+        _ = ctrl_break.recv() => 130,
+      },
+      Err(_) => match tokio::signal::ctrl_c().await {
+        Ok(()) => 130,
+        Err(_) => std::future::pending().await,
+      },
+    }
+  }
+  #[cfg(not(any(unix, windows)))]
   {
     match tokio::signal::ctrl_c().await {
       Ok(()) => 130,
