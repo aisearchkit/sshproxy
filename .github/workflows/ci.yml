@@ -15,11 +15,13 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: fmt --check
         run: cargo fmt --all -- --check
@@ -37,7 +39,7 @@ jobs:
         run: cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring client::tests::cancelled_channel_open_queue_reservation_does_not_enqueue_later -- --nocapture
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@845be2b000116fd92132d5d2e1d6f046b57e0261 # cargo-audit
 
       - name: Dependency security audit
         run: scripts/check-dependency-audit.sh
@@ -53,6 +55,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes openssh-server iproute2 nftables prometheus prometheus-alertmanager
           sudo install -d -m 755 /run/sshd
+
+      - name: Verify immutable GitHub Action pins
+        run: scripts/check-workflow-action-pins.sh
 
       - name: Validate integration harness syntax
         run: |
