@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file.
 ### Upgrade, rollback and native platform validation
 - Add a Linux/systemd transactional deployment helper with adjacent SHA-256 verification, safe archive extraction, binary/config snapshots, atomic executable replacement, liveness/readiness checks, automatic rollback and explicit snapshot rollback.
 - Add isolated deployment transaction tests covering successful upgrade, manual rollback, checksum tampering and automatic restoration after health-check failure.
+- Add a real-systemd live rehearsal harness using a temporary pinned-host-key OpenSSH server and echo target; verify real binary replacement, HTTP CONNECT/SOCKS5 echo, explicit rollback, and automatic rollback after injected E2E/startup failures.
 - Add native runtime smoke coverage for malformed config rejection, HTTP/SOCKS5/metrics listener startup, SOCKS5 greeting, health/readiness/metrics endpoints and graceful shutdown.
 - Run native runtime smoke on Linux GNU x86_64/ARM64, macOS Intel/ARM64 and Windows x86_64; keep Linux musl targets explicitly build-only.
 - Correct the macOS Intel native-target detection and assign its release build to an Intel runner; build Linux ARM64 GNU natively rather than through cross.

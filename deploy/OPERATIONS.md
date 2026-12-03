@@ -167,6 +167,22 @@ supports Linux/systemd only, with x86_64 GNU and aarch64 GNU release archives; m
 Windows deployments require their own service manager and installation/rollback procedure. It does not replace an end-to-end HTTP CONNECT and
 SOCKS5 check against the real SSH destination after deployment.
 
+For a real systemd transaction rehearsal, use the live integration harness on a disposable
+Linux VM (root required):
+
+```sh
+cargo build --release --locked
+sudo scripts/test-deploy-systemd-live.sh
+```
+
+The harness creates uniquely named temporary service/SSH accounts, a temporary systemd unit,
+an isolated sshd with a generated pinned host key, and a loopback TCP echo target. It exercises
+a real binary replacement, HTTP CONNECT and SOCKS5 bidirectional echo over SSH, explicit
+snapshot rollback, automatic rollback after an injected E2E failure, and automatic rollback
+after a candidate executable fails to start. It removes the temporary unit, accounts, binaries,
+configuration, snapshots and processes on exit. Run it only on a disposable VM; it is not a
+production service test and does not validate the operator's real SSH endpoint or credentials.
+
 Exercise the transaction logic without touching a real systemd service using:
 
 ```sh

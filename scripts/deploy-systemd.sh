@@ -195,7 +195,7 @@ PYEXTRACT
   switched=1
   mv -f "$new_binary_tmp" "$binary"
   systemctl restart "$service"
-  wait_for_endpoints || fail "new release did not become healthy and ready within 30 seconds"
+  wait_for_endpoints || fail "new release did not become healthy and ready within ${SSHPROXY_HEALTH_TIMEOUT_SECONDS:-30} seconds"
   run_smoke_script || fail "post-upgrade end-to-end smoke script failed"
   upgrade_success=1
   switched=0
