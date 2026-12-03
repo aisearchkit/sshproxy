@@ -153,7 +153,9 @@ while 16 end-to-end tunnels are active. It also retains direct authentication, h
 `scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
 The OpenSSH channel-open-under-load phase reports client-visible CONNECT latency and separately
 correlates russh local queue-admission wait, Session dispatch wait, and SSH open/confirmation
-round-trip P50/P95/P99 using the per-open diagnostic ID. CI builds the integration binary
+round-trip P50/P95/P99 using the per-open diagnostic ID. The same process-level integration
+suite verifies remote HTTP, SOCKS5 and metrics binds are rejected without the explicit
+`allow_unauthenticated_remote` opt-in, and that opt-in produces an exposure warning. CI builds the integration binary
 with the non-default `test-fault-injection` feature; setting
 `SSH_PROXY_TEST_PANIC_AFTER_CHANNEL_OPEN=1` injects one panic after a real successful
 channel confirmation. Do not enable this feature in production builds.
