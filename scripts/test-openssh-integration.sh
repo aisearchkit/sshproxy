@@ -17,6 +17,7 @@ proxy_pid=""
 sshd_pids=()
 echo_pid=""
 late_target_pid=""
+http_upstream_pid=""
 late_nft_table=""
 netem_active=0
 ssh_user="sshproxy-it-$$"
@@ -31,6 +32,7 @@ cleanup() {
   root_cmd userdel "$ssh_user" 2>/dev/null || true
   [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
   [[ -n "$late_target_pid" ]] && kill "$late_target_pid" 2>/dev/null || true
+  [[ -n "${http_upstream_pid:-}" ]] && kill "$http_upstream_pid" 2>/dev/null || true
   wait 2>/dev/null || true
   if [[ "${KEEP_TEST_ARTIFACTS:-0}" == 1 ]]; then
     echo "integration artifacts retained at $work" >&2
@@ -283,6 +285,84 @@ grep -q 'SOCKS5 proxy is exposed on a non-loopback address without client authen
 }
 kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
 echo "PASS: explicit remote-listener opt-in is accepted and emits the firewall warning"
+
+# Sensitive HTTP request material must never appear in proxy logs. Verify both
+# proxy-only credentials (stripped before forwarding) and end-to-end values.
+http_proxy_port="$(free_port)"
+http_upstream_port="$(free_port)"
+http_config="$work/http-redaction.yml"
+python3 - "$security_base" "$http_config" "$http_proxy_port" <<'PYHTTP'
+import sys
+source, target, port = sys.argv[1:]
+config = open(source, encoding='utf-8').read()
+config = config.replace('proxy:\n', f'proxy:\n  http:\n    listen: 127.0.0.1:{port}\n', 1)
+open(target, 'w', encoding='utf-8').write(config)
+PYHTTP
+chmod 600 "$http_config"
+python3 - "$http_upstream_port" >"$work/http-upstream.log" 2>&1 <<'PYUPSTREAM' &
+import socket,sys
+server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+server.bind(('127.0.0.1',int(sys.argv[1]))); server.listen(1)
+conn,_=server.accept(); data=b''
+while b'\r\n\r\n' not in data:
+    chunk=conn.recv(4096)
+    if not chunk: raise SystemExit('upstream received an incomplete HTTP request')
+    data+=chunk
+lower=data.lower()
+assert b'proxy-authorization:' not in lower, 'Proxy-Authorization must not reach the upstream'
+assert b'authorization: bearer origin-auth-canary' in lower, 'origin Authorization should remain end-to-end'
+assert b'cookie: session=cookie-canary' in lower, 'Cookie should remain end-to-end'
+assert b'token=query-canary' in lower, 'query string should reach the upstream'
+conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
+conn.close(); server.close()
+print('PASS: upstream received expected end-to-end headers and no proxy credentials')
+PYUPSTREAM
+http_upstream_pid=$!
+RUST_LOG=debug "$binary" -c "$http_config" --no-ui --log-format systemd >"$work/http-redaction.log" 2>&1 & proxy_pid=$!
+wait_log "$work/http-redaction.log" 'Established SSH session #1' 'HTTP log-redaction SSH session'
+python3 - "$http_proxy_port" "$http_upstream_port" <<'PYCLIENT'
+import socket,sys
+proxy,upstream=map(int,sys.argv[1:])
+s=socket.create_connection(('127.0.0.1',proxy),timeout=5); s.settimeout(5)
+request=(f'GET http://127.0.0.1:{upstream}/path?token=query-canary HTTP/1.1\r\n'
+         f'Host: 127.0.0.1:{upstream}\r\n'
+         'Proxy-Authorization: Bearer proxy-auth-canary\r\n'
+         'Authorization: Bearer origin-auth-canary\r\n'
+         'Cookie: session=cookie-canary\r\n'
+         'Connection: close\r\n\r\n').encode()
+s.sendall(request); response=b''
+while chunk:=s.recv(4096): response+=chunk
+assert response.startswith(b'HTTP/1.1 200'), response[:200]
+assert response.endswith(b'ok'), response[-100:]
+s.close()
+PYCLIENT
+wait "$http_upstream_pid" || { cat "$work/http-upstream.log" >&2; exit 1; }
+http_upstream_pid=""
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+for canary in proxy-auth-canary origin-auth-canary cookie-canary query-canary; do
+  if grep -q "$canary" "$work/http-redaction.log"; then
+    cat "$work/http-redaction.log" >&2
+    echo "sensitive HTTP request value leaked into proxy logs: $canary" >&2
+    exit 1
+  fi
+done
+echo "PASS: HTTP Authorization, Cookie, proxy credentials and query values are absent from proxy logs"
+
+# Invalid private-key parser diagnostics must not echo the key file contents.
+printf '%s\n' 'PRIVATE_KEY_CONTENT_CANARY_MUST_NEVER_APPEAR_IN_LOGS' >"$work/invalid_private_key"
+chmod 600 "$work/invalid_private_key"
+invalid_key_config="$work/invalid-private-key.yml"
+write_config "$invalid_key_config" "$work/invalid_private_key" "$work/host_key_1.pub" "$ssh_port_1" no
+set +e
+"$binary" -c "$invalid_key_config" --no-ui --log-format systemd >"$work/invalid-private-key.log" 2>&1
+invalid_key_status=$?
+set -e
+[[ "$invalid_key_status" == 3 ]] || { cat "$work/invalid-private-key.log" >&2; echo "invalid private key should exit 3, got $invalid_key_status" >&2; exit 1; }
+if grep -q 'PRIVATE_KEY_CONTENT_CANARY' "$work/invalid-private-key.log"; then
+  echo "private-key file contents leaked through parser diagnostics" >&2
+  exit 1
+fi
+echo "PASS: invalid private-key diagnostics do not echo private-key file contents"
 
 # Direct SSH authentication, pinned host key and an end-to-end SOCKS5 tunnel.
 config="$work/direct.yml"; log="$work/direct.log"

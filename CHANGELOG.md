@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Credential and request-data log redaction
+- Add a real OpenSSH HTTP-forwarding regression that sends canary Proxy-Authorization, Authorization, Cookie and query values; verify the expected end-to-end headers reach the upstream while none of the canaries appear in sshproxy logs.
+- Verify malformed private-key parser diagnostics do not echo private-key file contents, complementing the rejected-authentication log check.
+
 ### CI supply-chain hardening
 - Pin every third-party GitHub Action to a reviewed immutable 40-character commit SHA, disable persisted checkout credentials, and add a CI guard against mutable action references.
 
