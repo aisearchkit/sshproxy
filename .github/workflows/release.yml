@@ -99,6 +99,29 @@ jobs:
         if: ${{ !matrix.use_cross }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Native binary smoke test
+        if: ${{ !matrix.use_cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS/$(uname -m)" in
+            Linux/x86_64) native_target=x86_64-unknown-linux-gnu ;;
+            macOS/arm64) native_target=aarch64-apple-darwin ;;
+            macOS/x86_64) native_target=x86_64-apple-darwin ;;
+            Windows/*) native_target=x86_64-pc-windows-msvc ;;
+            *) native_target=unknown ;;
+          esac
+          if [[ "$native_target" != "${{ matrix.target }}" ]]; then
+            echo "Skipping execution smoke for cross-architecture target ${{ matrix.target }} on $RUNNER_OS/$(uname -m)"
+            exit 0
+          fi
+          binary="target/${{ matrix.target }}/release/${APP}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then binary="${binary}.exe"; fi
+          version="$("$binary" --version)"
+          echo "$version"
+          [[ "$version" == "${APP} "* ]]
+          "$binary" --help >/dev/null
+
       - name: Package (Unix)
         if: startsWith(github.ref, 'refs/tags/') && runner.os != 'Windows'
         shell: bash
@@ -113,6 +136,7 @@ jobs:
           cp README.md CONFIGURATION.md CHANGELOG.md LICENSE "$staging/"
           tar czf "${staging}.tar.gz" "$staging"
           shasum -a 256 "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
+          python3 scripts/verify_release_checksums.py .
 
       - name: Package (Windows)
         if: startsWith(github.ref, 'refs/tags/') && runner.os == 'Windows'
@@ -125,6 +149,7 @@ jobs:
           Copy-Item -Path @("README.md", "CONFIGURATION.md", "CHANGELOG.md", "LICENSE") -Destination "$staging/"
           Compress-Archive -Path $staging -DestinationPath "${staging}.zip"
           Get-FileHash "${staging}.zip" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  ${staging}.zip" } | Out-File -Encoding ascii "${staging}.zip.sha256"
+          python scripts/verify_release_checksums.py .
 
       - name: Upload to release
         if: startsWith(github.ref, 'refs/tags/')

@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Release artifact verification
+- Verify every generated archive against its SHA-256 sidecar before upload and provide a portable post-download verifier.
+- Add native `--version`/`--help` smoke tests when the release runner architecture matches the target; cross-architecture jobs remain compile-only.
+
 ### Credential and request-data log redaction
 - Add a real OpenSSH HTTP-forwarding regression that sends canary Proxy-Authorization, Authorization, Cookie and query values; verify the expected end-to-end headers reach the upstream while none of the canaries appear in sshproxy logs.
 - Verify malformed private-key parser diagnostics do not echo private-key file contents, complementing the rejected-authentication log check.

@@ -59,6 +59,9 @@ jobs:
       - name: Verify immutable GitHub Action pins
         run: scripts/check-workflow-action-pins.sh
 
+      - name: Verify release checksum tooling
+        run: python3 scripts/test-release-checksums.py
+
       - name: Validate integration harness syntax
         run: |
           bash -n scripts/*.sh
