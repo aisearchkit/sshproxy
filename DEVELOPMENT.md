@@ -70,20 +70,25 @@ The ordinary Handle queue and inbound channel-data queue are distinct. Channel w
 | `src/main.rs`, `src/cli.rs`, `src/logging.rs` | Process lifecycle, CLI schema, log routing and file rotation |
 | `src/config.rs` | YAML schema, validation, normalized runtime defaults, durations/sizes, environment expansion |
 | `src/connector.rs` | SSH-independent `Connector` contract, phase-specific `ConnectTimeouts`, typed errors |
-| `src/ssh_connector.rs` | SSH connector orchestration and destination admission |
-| `src/ssh_connector/session.rs` | SSH Session generation, authentication, jump-host setup and reconnect lifecycle |
-| `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, cancellation boundary, late-channel cleanup, panic supervision, and ChannelConn I/O/close semantics |
+| `src/ssh_connector.rs`, `src/ssh_connector/tests/` | SSH connector orchestration and destination admission; configuration, channel, pending-open and lifecycle tests |
+| `src/ssh_connector/session.rs`, `session/lifecycle.rs` | SSH Session generation, authentication, jump-host setup, disconnect handling and reconnect lifecycle |
+| `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, cancellation boundary, late-channel cleanup and panic supervision |
+| `src/ssh_connector/channel/connection.rs` | `ChannelConn` AsyncRead/AsyncWrite, session invalidation and bounded channel close |
 | `src/ssh_connector/pending.rs` | Globally bounded pending opens scoped by SSH Session generation and per-attempt lifecycle, destination poison/cooldown and recovery probes |
-| `src/proxy_http.rs` | HTTP listener, request dispatch, CONNECT upgrade and shared HTTP helpers |
+| `src/proxy_http.rs`, `src/proxy_http/tests/` | HTTP listener, request dispatch, CONNECT upgrade, shared helpers, and tests grouped by lifecycle, request-send/response deadlines, streaming and CONNECT |
 | `src/proxy_http/forward.rs`, `body_progress.rs` | Plain HTTP upstream forwarding, request flush tracking and upstream-task cancellation ownership |
 | `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel |
-| `src/tunnel.rs` | Full-duplex copying, backpressure, half-close |
+| `src/tunnel.rs`, `src/tunnel/tests.rs` | Full-duplex copying, backpressure, half-close and directional-copy regression tests |
 | `src/async_close.rs` | Bounded close handshake abstraction |
 | `src/connect_log.rs`, `src/metrics.rs`, `src/metrics/server.rs` | Connection reporting, metric state and the metrics HTTP endpoint |
 | `src/trace.rs` | Process-wide request IDs and async task-local correlation context |
 | `src/ui.rs`, `src/ui/render.rs` | Terminal lifecycle/log integration and pure status-bar rendering |
 
 The `Connector` trait is the seam between the protocol adapters and SSH. Tests should use deterministic fake connectors rather than requiring a live SSH server.
+
+### Source-file organization
+
+Keep Rust files cohesive around one responsibility. When an implementation file grows beyond roughly 400–500 lines, review whether distinct responsibilities should become child modules; move substantial test suites into a sibling `tests.rs` module when doing so makes the implementation easier to scan. This is a review trigger, not a hard line-count limit: do not split tightly coupled code merely to satisfy a number, and do not create one-file-per-function modules. Keep module boundaries aligned with ownership, lifecycle and protocol responsibilities, and update this architecture map when moving code.
 
 On Unix, startup rejects SSH private-key files with any group/other permission bits before parsing or connecting; owner-readable `0400` and owner read/write `0600` are accepted. The setup wizard stages generated config in a unique `create_new` file with mode `0600`, syncs it, then renames it into place. Existing config files that are group/other-readable remain usable but produce a warning because they disclose SSH endpoint/account metadata. Windows relies on restrictive filesystem ACLs.
 
