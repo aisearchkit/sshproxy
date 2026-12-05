@@ -170,6 +170,15 @@ impl ChannelReadHalf {
     pub fn make_reader_ext(&mut self, ext: Option<u32>) -> impl AsyncRead + '_ {
         io::ChannelRx::new(self, ext)
     }
+
+    /// Make a reader that records whether EOF came from SSH CHANNEL_EOF or
+    /// CHANNEL_CLOSE. Data delivery and EOF ordering are identical to `make_reader`.
+    pub fn make_reader_with_eof_signal(
+        &mut self,
+        eof_signal: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> impl AsyncRead + '_ {
+        io::ChannelRx::new_with_eof_signal(self, None, eof_signal)
+    }
 }
 
 /// A handle to the writing part of a session channel.

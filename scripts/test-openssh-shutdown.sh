@@ -167,9 +167,61 @@ wait "$client_pid"
 set +e; wait "$proxy_pid"; status=$?; set -e
 proxy_pid=""
 [[ "$status" -eq 0 ]] || { cat "$work/drain.log" >&2; echo "graceful SIGTERM exit=${status}, expected 0" >&2; exit 1; }
-grep -q 'both active tunnels transferred data after SIGTERM' "$work/drain-client.log"
+grep -q 'active tunnels drained; pre-accepted SOCKS5 request was rejected after SIGTERM' "$work/drain-client.log"
 ! grep -q 'Graceful shutdown deadline exceeded' "$work/drain.log"
+grep -q 'Stopping SSH session #1 after proxy tunnels drained' "$work/drain.log"
+grep -q 'SSH session #1 disconnect callback completed' "$work/drain.log"
 echo "PASS: active HTTP CONNECT and SOCKS5 tunnels continued transferring data during SIGTERM drain"
+
+# Reuse the local sshd as both the Jump Host and target SSH endpoint. This exercises
+# the two-hop intentional-disconnect path without requiring a second daemon.
+cat >"$work/jump-proxy.yml" <<CONFIG
+proxy:
+  http:
+    listen: 127.0.0.1:${http_port}
+  socks5:
+    listen: 127.0.0.1:${socks_port}
+  max_connections: 64
+ssh:
+  user: ${ssh_user}
+  identity_file: ${work}/client_key
+  server: 127.0.0.1:${ssh_port}
+  server_public_key_file: ${work}/host_key.pub
+  jump:
+    server: 127.0.0.1:${ssh_port}
+    server_public_key_file: ${work}/host_key.pub
+  backoff:
+    min_delay: 200ms
+    max_delay: 1s
+    factor: 2.0
+  keepalive:
+    interval: 1s
+    threshold: 2
+CONFIG
+RUST_LOG=debug "$binary" -c "$work/jump-proxy.yml" --no-ui --log-format systemd >"$work/jump-drain.log" 2>&1 &
+proxy_pid=$!
+for _ in $(seq 1 200); do
+  grep -q 'Established SSH session #1' "$work/jump-drain.log" && break
+  kill -0 "$proxy_pid" 2>/dev/null || { cat "$work/jump-drain.log" >&2; exit 1; }
+  sleep .05
+done
+grep -q 'Established SSH session #1' "$work/jump-drain.log" || { cat "$work/jump-drain.log" >&2; echo "Jump Host proxy did not establish SSH" >&2; exit 1; }
+python3 "$repo_root/scripts/test-shutdown-tunnels.py" \
+  --http-port "$http_port" --socks-port "$socks_port" --target-port "$echo_port" \
+  --ready-file "$work/jump-drain-ready" --release-file "$work/jump-release" >"$work/jump-drain-client.log" 2>&1 &
+client_pid=$!
+for _ in $(seq 1 200); do [[ -s "$work/jump-drain-ready" ]] && break; kill -0 "$client_pid" 2>/dev/null || { cat "$work/jump-drain-client.log" >&2; exit 1; }; sleep .05; done
+[[ -s "$work/jump-drain-ready" ]] || { cat "$work/jump-drain-client.log" >&2; exit 1; }
+kill -TERM "$proxy_pid"
+sleep .2
+touch "$work/jump-release"
+wait "$client_pid"
+set +e; wait "$proxy_pid"; status=$?; set -e
+proxy_pid=""
+[[ "$status" -eq 0 ]] || { cat "$work/jump-drain.log" >&2; echo "Jump Host graceful SIGTERM exit=${status}, expected 0" >&2; exit 1; }
+grep -q 'SSH session #1 disconnect callback completed' "$work/jump-drain.log"
+grep -q 'Jump Host disconnect callback for SSH session #1 completed' "$work/jump-drain.log"
+echo "PASS: target and Jump Host both completed SSH disconnect callbacks after tunnel drain"
 
 start_proxy force
 python3 "$repo_root/scripts/test-shutdown-tunnels.py" \
@@ -196,3 +248,28 @@ if ! wait "$client_pid"; then cat "$work/force-client.log" >&2; echo "forced-shu
 grep -q 'Graceful shutdown deadline exceeded; aborting remaining connections' "$work/force.log" || { cat "$work/force.log" >&2; echo "30-second force-abort log missing" >&2; exit 1; }
 grep -q 'forced shutdown closed 2 active tunnels' "$work/force-client.log" || { cat "$work/force-client.log" >&2; exit 1; }
 echo "PASS: 30-second SIGTERM deadline aborted both active tunnels after ${elapsed_ms}ms"
+
+# A connector that is in its reconnect/backoff loop must also stop promptly; it must
+# not continue retrying after the listeners have shut down.
+root_cmd kill "$sshd_pid"
+sshd_pid=""
+sleep .2
+RUST_LOG=debug "$binary" -c "$work/proxy.yml" --no-ui --log-format systemd >"$work/reconnect.log" 2>&1 &
+proxy_pid=$!
+for _ in $(seq 1 200); do
+  grep -q 'retrying' "$work/reconnect.log" && break
+  kill -0 "$proxy_pid" 2>/dev/null || { cat "$work/reconnect.log" >&2; exit 1; }
+  sleep .05
+done
+grep -q 'retrying' "$work/reconnect.log" || { cat "$work/reconnect.log" >&2; echo "connector did not enter reconnect backoff" >&2; exit 1; }
+kill -TERM "$proxy_pid"
+for _ in $(seq 1 100); do
+  state="$(ps -o stat= -p "$proxy_pid" 2>/dev/null | tr -d ' ' || true)"
+  if [[ -z "$state" || "$state" == Z* ]]; then break; fi
+  sleep .05
+done
+set +e; wait "$proxy_pid"; status=$?; set -e
+proxy_pid=""
+[[ "$status" -eq 0 ]] || { cat "$work/reconnect.log" >&2; echo "shutdown during reconnect exited ${status}, expected 0" >&2; exit 1; }
+grep -q 'SSH connector stopped during connection/reconnection attempt' "$work/reconnect.log" || { cat "$work/reconnect.log" >&2; echo "connector did not confirm reconnect-loop cancellation" >&2; exit 1; }
+echo "PASS: SIGTERM cancelled SSH reconnect/backoff without another connection attempt"

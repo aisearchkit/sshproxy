@@ -7,8 +7,8 @@ cd "$repo_root"
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
 
-# Do not globally ignore the RustSec notice: inspect the full report and whitelist
-# only the known wasm32-only chrono maintenance notice below.
+# Inspect the full RustSec report and whitelist only the exact reviewed informational
+# notices below; never suppress all warnings or vulnerabilities globally.
 cargo audit --json >"$report"
 python3 - "$report" <<'PY'
 import json

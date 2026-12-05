@@ -35,7 +35,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
-use crate::async_close;
+use crate::async_close::{self, AsyncClose};
 use crate::connect_log::ConnectReporter;
 use crate::connector::{ConnectError, ConnectTimeouts, Connector};
 use crate::inet_addr::InetAddr;
@@ -235,6 +235,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
 /// time, 503 when the SSH link itself is down, 502 otherwise (refused/blocked).
 fn status_for(e: &ConnectError) -> u16 {
   match e {
+    ConnectError::ShuttingDown => 503,
     ConnectError::OpenTimeout { .. } | ConnectError::SetupTimeout { .. } | ConnectError::Suspended => 504,
     ConnectError::NoSession { .. } | ConnectError::SessionLost { .. } | ConnectError::CapacityExceeded { .. } => 503,
     ConnectError::Rejected { .. } | ConnectError::Blocked { .. } | ConnectError::ChannelOpenTaskFailed { .. } => 502,
@@ -347,8 +348,28 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
         let mut upgraded = TokioIo::new(upgraded);
         let started = Instant::now();
         match crate::tunnel::copy_bidirectional(&mut upgraded, &mut conn, buffer_size).await {
-          Ok(stats) => reporter.tunnel_completed("http", conn_nr, trace.id, &dst, stats, started.elapsed()),
-          Err(e) => reporter.tunnel_io_error("http", conn_nr, trace.id, &dst, started.elapsed(), &e),
+          Ok(stats) => reporter.tunnel_completed(
+            "http",
+            conn_nr,
+            trace.id,
+            &dst,
+            crate::connect_log::TunnelCompletion {
+              stats,
+              peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
+            },
+            started.elapsed(),
+          ),
+          Err(error) => reporter.tunnel_io_error(
+            "http",
+            conn_nr,
+            trace.id,
+            &dst,
+            started.elapsed(),
+            &crate::connect_log::TunnelIoFailure {
+              error,
+              peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
+            },
+          ),
         }
         if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
           log::error!(

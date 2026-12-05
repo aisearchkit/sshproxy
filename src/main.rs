@@ -479,11 +479,17 @@ async fn main_with_result() -> Result<(), ExitCode> {
   tokio::select! {
     code = shutdown => {
       log::info!("Shutting down; stopping listeners and draining active connections (30s deadline)");
+      connector.begin_shutdown();
       let _ = shutdown_tx.send(true);
       let drained = tokio::time::timeout(Duration::from_secs(30), async {
+        // The admission flag is visible immediately; this barrier waits for every
+        // channel-open/reconnect operation that entered before shutdown. Once it
+        // returns, no further SSH channel can be created.
+        connector.wait_for_tunnel_setups().await;
         while let Some(result) = servers.join_next().await {
           if let Err(error) = result { log::error!("Listener task failed during shutdown: {error}"); }
         }
+        connector.shutdown().await;
       }).await;
       if drained.is_err() {
         report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
@@ -506,9 +512,27 @@ async fn main_with_result() -> Result<(), ExitCode> {
       } else {
         log::error!("A listener stopped unexpectedly");
       }
+      connector.begin_shutdown();
       let _ = shutdown_tx.send(true);
-      servers.abort_all();
-      while servers.join_next().await.is_some() {}
+      let drained = tokio::time::timeout(Duration::from_secs(30), async {
+        // Let the remaining listeners use the same graceful connection-drain path
+        // as a handled signal. Aborting their parent tasks would detach HTTP upgrade
+        // tasks from their TaskTracker and bypass the process-wide drain deadline.
+        connector.wait_for_tunnel_setups().await;
+        while let Some(result) = servers.join_next().await {
+          if let Err(error) = result {
+            log::error!("Listener task failed while stopping after an unexpected exit: {error}");
+          }
+        }
+        connector.shutdown().await;
+      })
+      .await;
+      if drained.is_err() {
+        report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
+        log::warn!("Shutdown after an unexpected listener exit exceeded the 30s deadline; aborting and exiting process");
+        drop(_ui_guard);
+        std::process::exit(5);
+      }
       report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
       Err(ExitCode::from(5))
     }

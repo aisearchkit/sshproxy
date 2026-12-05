@@ -74,6 +74,14 @@ def main() -> None:
         open_http(args.http_port, args.target_port),
         open_socks(args.socks_port, args.target_port),
     ]
+    pending = None
+    if args.release_file:
+        # A TCP connection accepted before SIGTERM but not yet issued CONNECT must
+        # not be allowed to open a new SSH channel after tunnel admission closes.
+        pending = socket.create_connection(("127.0.0.1", args.socks_port), timeout=8)
+        pending.settimeout(8)
+        pending.sendall(b"\x05\x01\x00")
+        assert recv_exact(pending, 2) == b"\x05\x00"
     for index, sock in enumerate(tunnels):
         round_trip(sock, f"initial-{index}-before-signal".encode())
     Path(args.ready_file).write_text("ready\n")
@@ -87,9 +95,15 @@ def main() -> None:
             time.sleep(0.02)
         for index, sock in enumerate(tunnels):
             round_trip(sock, f"payload-during-drain-{index}".encode())
-        print("PASS: both active tunnels transferred data after SIGTERM", flush=True)
+        assert pending is not None
+        pending.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + args.target_port.to_bytes(2, "big"))
+        rejection = recv_exact(pending, 10)
+        if rejection[1] == 0:
+            raise RuntimeError("pre-accepted SOCKS5 request opened a new tunnel after SIGTERM")
+        print("PASS: active tunnels drained; pre-accepted SOCKS5 request was rejected after SIGTERM", flush=True)
         for sock in tunnels:
             sock.close()
+        pending.close()
         return
 
     if not args.hold:

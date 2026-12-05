@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
@@ -37,9 +37,11 @@ use crate::connector::{self, ConnectError, ConnectTimeouts};
 use crate::inet_addr::InetAddr;
 use crate::log_throttle::human_duration;
 
+mod admission;
 mod channel;
 mod pending;
 mod session;
+use admission::TunnelAdmission;
 pub use channel::ChannelConn;
 #[cfg(test)]
 use channel::{ChannelOpenMetricGuard, classify_channel_open_error, describe_open_failure};
@@ -137,7 +139,9 @@ static CHANNEL_OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub struct Connector {
   current: Arc<ArcSwapOption<HandleGeneration>>,
   changed: Arc<Notify>,
-  join: JoinHandle<()>,
+  join: Mutex<Option<JoinHandle<()>>>,
+  shutdown_tx: watch::Sender<bool>,
+  admission: TunnelAdmission,
   /// Destinations whose channel-open request coincided with russh tearing down the
   /// whole session because it couldn't parse the server's rejection (see
   /// `connector_loop`'s `SshEncoding` handling). Only that case -- a destination that
@@ -162,7 +166,8 @@ impl Connector {
     let current = Arc::new(ArcSwapOption::from(None));
     let changed = Arc::new(Notify::new());
     let metrics = config.metrics.clone();
-    let join = tokio::spawn(connector_loop(config, current.clone(), changed.clone()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let join = tokio::spawn(connector_loop(config, current.clone(), changed.clone(), shutdown_rx));
     let poisoned_destinations = Arc::new(Mutex::new(HashMap::<InetAddr, PoisonRecord>::new()));
     {
       let poisoned_destinations = poisoned_destinations.clone();
@@ -179,7 +184,9 @@ impl Connector {
     Connector {
       current,
       changed,
-      join,
+      join: Mutex::new(Some(join)),
+      shutdown_tx,
+      admission: TunnelAdmission::new(),
       poisoned_destinations,
       pending_opens: Arc::new(PendingOpens::default()),
       metrics,
@@ -291,9 +298,41 @@ impl Connector {
   }
 }
 
+impl Connector {
+  /// Atomically closes tunnel admission and waits for channel-open/recovery operations
+  /// that entered before shutdown to finish. Existing established streams are not
+  /// affected and remain available for the proxy's drain phase.
+  pub fn begin_shutdown(&self) {
+    self.admission.begin_close();
+  }
+
+  pub async fn wait_for_tunnel_setups(&self) {
+    self.admission.wait_for_inflight().await;
+  }
+
+  /// Stops reconnecting and gracefully disconnects the current SSH session. Call only
+  /// after proxy connection tasks and their established tunnels have drained.
+  pub async fn shutdown(&self) {
+    let _ = self.shutdown_tx.send(true);
+    let join = self.join.lock().unwrap().take();
+    if let Some(mut join) = join {
+      match tokio::time::timeout(Duration::from_secs(5), &mut join).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("SSH connector task failed during shutdown: {error}"),
+        Err(_) => {
+          log::warn!("SSH connector shutdown timed out; aborting reconnect task");
+          join.abort();
+        }
+      }
+    }
+  }
+}
+
 impl Drop for Connector {
   fn drop(&mut self) {
-    self.join.abort();
+    if let Some(join) = self.join.get_mut().unwrap().take() {
+      join.abort();
+    }
   }
 }
 
@@ -353,26 +392,35 @@ impl connector::Connector for Connector {
     src: &SocketAddr,
     timeouts: ConnectTimeouts,
   ) -> Result<Self::Connection, ConnectError> {
-    let probe_guard = match self.check_poison(dst) {
-      Ok(Some(token)) => Some(PoisonProbeGuard::new(
-        self.poisoned_destinations.clone(),
-        dst.clone(),
-        token,
-      )),
-      Ok(None) => None,
-      Err(remaining) => return Err(ConnectError::Blocked { remaining }),
+    let Some((_admission, mut closed_rx)) = self.admission.enter().await else {
+      return Err(ConnectError::ShuttingDown);
     };
+    tokio::select! {
+      biased;
+      _ = closed_rx.changed() => Err(ConnectError::ShuttingDown),
+      result = async {
+        let probe_guard = match self.check_poison(dst) {
+          Ok(Some(token)) => Some(PoisonProbeGuard::new(
+            self.poisoned_destinations.clone(),
+            dst.clone(),
+            token,
+          )),
+          Ok(None) => None,
+          Err(remaining) => return Err(ConnectError::Blocked { remaining }),
+        };
 
-    let probe_token = probe_guard.as_ref().map(|guard| guard.token.clone());
-    let result = self.connect_inner(dst, src, timeouts, probe_token.as_ref()).await;
+        let probe_token = probe_guard.as_ref().map(|guard| guard.token.clone());
+        let result = self.connect_inner(dst, src, timeouts, probe_token.as_ref()).await;
 
-    // On cancellation, PoisonProbeGuard::drop releases the slot. On ordinary
-    // completion, success clears the matching poison record and failure releases
-    // the slot for a later probe. A stale guard cannot mutate a newer probe.
-    if let Some(guard) = probe_guard {
-      guard.complete(result.is_ok());
+        // On cancellation, PoisonProbeGuard::drop releases the slot. On ordinary
+        // completion, success clears the matching poison record and failure releases
+        // the slot for a later probe. A stale guard cannot mutate a newer probe.
+        if let Some(guard) = probe_guard {
+          guard.complete(result.is_ok());
+        }
+        result
+      } => result,
     }
-    result
   }
 }
 

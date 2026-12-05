@@ -3,6 +3,7 @@ use std::io;
 use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
 use super::super::SessionState;
-use crate::async_close::AsyncClose;
+use crate::async_close::{AsyncClose, PeerEofKind};
 use crate::connector;
 
 #[self_referencing]
@@ -46,6 +47,7 @@ pub struct ChannelConn {
   writer: Pin<Box<dyn AsyncWrite + Send>>,
   /// Where to account the payload bytes passing through (sent / received).
   metrics: Option<Arc<crate::metrics::Metrics>>,
+  peer_eof: Arc<AtomicU8>,
 }
 
 impl ChannelConn {
@@ -56,11 +58,13 @@ impl ChannelConn {
   ) -> ChannelConn {
     let (read_half, write_half) = channel.split();
     let writer = Box::pin(write_half.make_writer());
+    let peer_eof = Arc::new(AtomicU8::new(0));
+    let reader_eof = Arc::clone(&peer_eof);
     ChannelConn {
       invalidated_rx,
       reader: ChannelReaderBuilder {
         channel: read_half,
-        reader_builder: |channel: &mut ChannelReadHalf| Box::pin(channel.make_reader()),
+        reader_builder: |channel: &mut ChannelReadHalf| Box::pin(channel.make_reader_with_eof_signal(reader_eof)),
       }
       .build(),
       closer: Option::Some(
@@ -72,6 +76,7 @@ impl ChannelConn {
       ),
       writer,
       metrics,
+      peer_eof,
     }
   }
 
@@ -124,6 +129,14 @@ impl Drop for ChannelConn {
 }
 
 impl AsyncClose for ChannelConn {
+  fn peer_eof_kind(&self) -> Option<PeerEofKind> {
+    match self.peer_eof.load(Ordering::Acquire) {
+      1 => Some(PeerEofKind::SshChannelEof),
+      2 => Some(PeerEofKind::SshChannelClose),
+      _ => None,
+    }
+  }
+
   fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let conn = self.deref_mut();
     if conn.already_invalidated() {

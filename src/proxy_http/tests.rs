@@ -7,6 +7,7 @@ mod header_tests {
   #[test]
   fn maps_each_connector_failure_to_the_expected_http_status() {
     let cases = [
+      (ConnectError::ShuttingDown, 503),
       (ConnectError::OpenTimeout { waited: Duration::ZERO }, 504),
       (ConnectError::SetupTimeout { waited: Duration::ZERO }, 504),
       (ConnectError::Suspended, 504),

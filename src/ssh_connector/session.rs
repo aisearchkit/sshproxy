@@ -81,6 +81,7 @@ pub(super) enum SessionState {
   Alive,
   Dead,
   ChannelRejectParseBug,
+  Stopping,
 }
 
 /// A single "generation" of SSH connection: the live `Handle`, plus a channel that

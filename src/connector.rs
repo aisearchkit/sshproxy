@@ -71,6 +71,8 @@ pub trait Connector {
 /// answer their clients, accurately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
+  /// The proxy is shutting down and no longer accepts new SSH tunnels.
+  ShuttingDown,
   /// The destination is on the local block-list because a previous request for it
   /// crashed the SSH session (see `ssh_connector`'s `poison_destination`).
   Blocked { remaining: Duration },
@@ -109,6 +111,7 @@ pub enum ConnectError {
 impl fmt::Display for ConnectError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      ConnectError::ShuttingDown => f.write_str("proxy is shutting down; new tunnels are disabled"),
       ConnectError::Blocked { remaining } => write!(
         f,
         "destination temporarily blocked for {:.0}s: it previously crashed the SSH session \

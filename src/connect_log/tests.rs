@@ -143,3 +143,38 @@ fn tracked_destinations_stay_bounded() {
   }
   assert!(state.per_destination.len() <= MAX_TRACKED_DESTINATIONS);
 }
+
+#[test]
+fn peer_eof_diagnostics_keep_ssh_eof_and_close_distinct() {
+  assert_eq!(
+    ConnectReporter::peer_eof_label(Some(crate::async_close::PeerEofKind::SshChannelEof)),
+    "SSH CHANNEL_EOF"
+  );
+  assert_eq!(
+    ConnectReporter::peer_eof_label(Some(crate::async_close::PeerEofKind::SshChannelClose)),
+    "SSH CHANNEL_CLOSE"
+  );
+  assert_eq!(ConnectReporter::peer_eof_label(None), "protocol reason unavailable");
+}
+
+#[test]
+fn first_eof_diagnostics_identify_the_observed_read_side_and_ssh_message() {
+  assert_eq!(
+    ConnectReporter::first_eof_label(crate::tunnel::Direction::ClientToUpstream, None),
+    "client read side (TCP EOF)"
+  );
+  assert_eq!(
+    ConnectReporter::first_eof_label(
+      crate::tunnel::Direction::UpstreamToClient,
+      Some(crate::async_close::PeerEofKind::SshChannelEof),
+    ),
+    "upstream read side (SSH CHANNEL_EOF)"
+  );
+  assert_eq!(
+    ConnectReporter::first_eof_label(
+      crate::tunnel::Direction::UpstreamToClient,
+      Some(crate::async_close::PeerEofKind::SshChannelClose),
+    ),
+    "upstream read side (SSH CHANNEL_CLOSE)"
+  );
+}

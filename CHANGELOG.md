@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.13] — SSH shutdown correctness and channel close diagnostics (2026-12-05)
+
+### SSH Session shutdown and tunnel draining
+- Close SSH tunnel admission atomically before listener shutdown; wait for in-flight Session/channel-open setup operations, then reject later tunnel attempts without disturbing established streams.
+- Stop the reconnect loop on shutdown, send an explicit SSH `DISCONNECT` to the target Session and optional Jump Host after proxy tunnels drain, and wait for bounded russh disconnect callbacks.
+- Keep admission closure, proxy drain, and SSH disconnect inside the existing 30-second process shutdown deadline; retain forced process exit as the hard fallback.
+- Document the Session lifecycle and add concurrency coverage for admission closure, pre-accepted SOCKS5 request rejection, target/Jump Host disconnect callbacks, reconnect-backoff cancellation, and the unchanged 30-second hard deadline in real-OpenSSH tests.
+
+### SSH tunnel close diagnostics
+- Preserve whether the SSH peer ended a channel read side with `CHANNEL_EOF` or `CHANNEL_CLOSE` as sideband metadata, without changing `AsyncRead`, queued-data draining, half-close propagation or channel flow control.
+- Report the first EOF direction and the observed SSH channel message separately; keep the distinction between an SSH channel control message and the actual TCP hop that initiated closure. Apply the same attribution to successful tunnel completion and I/O-error logs for HTTP CONNECT and SOCKS5.
+
+### Development workflow
+- Make module splitting responsibility-driven rather than using source-file line counts as a trigger.
+
 ## [0.0.12] — deployment safety, lifecycle recovery and platform validation (2026-12-03)
 
 ### Upgrade, rollback and native platform validation

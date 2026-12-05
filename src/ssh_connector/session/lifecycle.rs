@@ -132,6 +132,7 @@ pub(in crate::ssh_connector) async fn connector_loop(
   config: Config,
   current: Arc<ArcSwapOption<HandleGeneration>>,
   changed: Arc<Notify>,
+  mut shutdown: watch::Receiver<bool>,
 ) {
   let backoff = ExponentialBuilder::new()
     .without_max_times()
@@ -159,6 +160,9 @@ pub(in crate::ssh_connector) async fn connector_loop(
   let mut session_nr: u64 = 0;
 
   loop {
+    if *shutdown.borrow() {
+      return;
+    }
     let mut ctx = BackoffContext {
       config: config.clone(),
       ssh_config: ssh_config.clone(),
@@ -166,14 +170,28 @@ pub(in crate::ssh_connector) async fn connector_loop(
       disconnected: Arc::new(SetOnce::<client::DisconnectReason<russh::Error>>::new()),
       failure_throttle: LogThrottle::new(config.log_repeat_interval),
     };
-    let (_, result) = connect_attempt.retry(backoff).context(&mut ctx).await;
-    let disconnected = ctx.disconnected;
+    let result = {
+      let retry = connect_attempt.retry(backoff).context(&mut ctx);
+      tokio::pin!(retry);
+      tokio::select! {
+        biased;
+        signal_result = shutdown.changed() => {
+          if signal_result.is_err() || *shutdown.borrow() {
+            log::info!("SSH connector stopped during connection/reconnection attempt");
+            return;
+          }
+          continue;
+        }
+        (_, result) = &mut retry => result,
+      }
+    };
+    let disconnected = ctx.disconnected.clone();
+    let prior_connect_failures = ctx.failure_throttle.count();
+    let prior_connect_failures_elapsed = ctx.failure_throttle.first_at().map(|t| t.elapsed());
     let Established { handle, remote, jump } = match result {
       Ok(established) => established,
       Err(_) => unreachable!("Backoff should be perpetual"),
     };
-    let prior_connect_failures = ctx.failure_throttle.count();
-    let prior_connect_failures_elapsed = ctx.failure_throttle.first_at().map(|t| t.elapsed());
 
     session_nr += 1;
     let (invalidated_tx, _) = watch::channel(SessionState::Alive);
@@ -219,7 +237,50 @@ pub(in crate::ssh_connector) async fn connector_loop(
     // useless (the real session runs inside a channel of the jump session; the jump
     // session exists only to carry it), so wait for whichever goes first.
     let established_at = Instant::now();
-    let (disconnect_reason, jump_died_first) = wait_for_disconnect(&disconnected, jump.as_ref()).await;
+    let disconnect_result = tokio::select! {
+      biased;
+      signal_result = shutdown.changed() => {
+        if signal_result.is_err() || *shutdown.borrow() {
+          log::info!("Stopping SSH session #{session_nr} after proxy tunnels drained");
+          if let Err(error) = generation.handle.disconnect(
+            russh::Disconnect::ByApplication,
+            "sshproxy shutting down",
+            "",
+          ).await {
+            log::warn!("Could not send SSH disconnect for session #{session_nr}: {error}");
+          }
+          if let Some(jump) = jump.as_ref()
+            && let Err(error) = jump._handle.disconnect(
+              russh::Disconnect::ByApplication,
+              "sshproxy shutting down",
+              "",
+            ).await
+          {
+            log::debug!("Could not send Jump Host disconnect for SSH session #{session_nr}: {error}");
+          }
+          // The handler callback is the authoritative indication that russh's
+          // session task has processed the disconnect. Bound it independently; the
+          // process-wide 30-second deadline remains the final hard stop.
+          match timeout(Duration::from_secs(3), disconnected.wait()).await {
+            Ok(_) => log::info!("SSH session #{session_nr} disconnect callback completed"),
+            Err(_) => log::warn!("SSH session #{session_nr} did not complete its disconnect callback within 3s"),
+          }
+          if let Some(jump) = jump.as_ref() {
+            match timeout(Duration::from_secs(1), jump.disconnected.wait()).await {
+              Ok(_) => log::info!("Jump Host disconnect callback for SSH session #{session_nr} completed"),
+              Err(_) => log::debug!("Jump Host session for SSH session #{session_nr} did not complete its disconnect callback"),
+            }
+          }
+          current.store(None);
+          let _ = generation.invalidated_tx.send(SessionState::Stopping);
+          changed.notify_waiters();
+          return;
+        }
+        continue;
+      }
+      result = wait_for_disconnect(&disconnected, jump.as_ref()) => result,
+    };
+    let (disconnect_reason, jump_died_first) = disconnect_result;
     let lived = established_at.elapsed();
     config.metrics.record_ssh_lost();
     let is_channel_reject_bug = matches!(
@@ -244,6 +305,9 @@ pub(in crate::ssh_connector) async fn connector_loop(
     // needs a VPN nobody turned on can't be mistaken for the link being flaky.
     // `Connector::connect` additionally poisons the destination it was opening, so it
     // stops being able to take down session after session.
+    if *shutdown.borrow() {
+      return;
+    }
     if is_channel_reject_bug {
       handle_channel_reject_parse_bug(session_nr, &mut channel_reject_bug_throttle).await;
       continue;

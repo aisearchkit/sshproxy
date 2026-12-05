@@ -9,6 +9,7 @@ mod socks5_tests {
   #[test]
   fn maps_connector_failures_to_socks5_reply_codes() {
     let cases = [
+      (ConnectError::ShuttingDown, ReplyError::GeneralFailure),
       (
         ConnectError::OpenTimeout { waited: Duration::ZERO },
         ReplyError::ConnectionTimeout,

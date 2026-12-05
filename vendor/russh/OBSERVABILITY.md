@@ -23,9 +23,14 @@ is never serialized into SSH packets. The original public
 `ChannelRx` also treats a received `CHANNEL_CLOSE` as terminal EOF, just like
 `CHANNEL_EOF`. SSH peers may close a channel without first sending EOF. Previously
 that message fell through the reader's ignore branch, which self-woke and remained
-pending indefinitely. This fix changes only the local read-side interpretation of
-the already-terminal SSH channel message; it does not alter packet ordering,
-channel flow control, or Session scheduling. A focused regression test covers it.
+pending indefinitely. The reader also has an opt-in sideband signal that records
+whether the terminal message was `CHANNEL_EOF` or `CHANNEL_CLOSE`; the ordinary
+`AsyncRead` interface and queued-data-before-EOF behavior remain unchanged. sshproxy
+uses this signal only for connection diagnostics. Focused regression tests verify both
+message kinds and that data queued before `CHANNEL_CLOSE` is still drained first.
+
+These changes affect only local read-side interpretation and optional diagnostics;
+they do not alter packet ordering, channel flow control, or Session scheduling.
 
 No queue priority, queue capacity, drain batch size, select branch, flow-control
 rule, or window accounting is changed. When upgrading russh, rebase the local

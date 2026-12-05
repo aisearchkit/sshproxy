@@ -8,8 +8,24 @@ use std::ops::DerefMut;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// Why the peer-facing read side of an SSH-backed stream reached EOF.
+///
+/// This is diagnostic sideband state: it does not change the `AsyncRead` contract
+/// or the ordering/draining of channel data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerEofKind {
+  SshChannelEof,
+  SshChannelClose,
+}
+
 pub trait AsyncClose {
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+  /// Returns the SSH peer's EOF/close message when the implementation can
+  /// distinguish it. `None` means the stream does not expose protocol-level detail.
+  fn peer_eof_kind(&self) -> Option<PeerEofKind> {
+    None
+  }
 }
 
 impl<P> AsyncClose for Pin<P>
@@ -19,6 +35,10 @@ where
 {
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     self.as_deref_mut().poll_close(cx)
+  }
+
+  fn peer_eof_kind(&self) -> Option<PeerEofKind> {
+    self.as_ref().get_ref().peer_eof_kind()
   }
 }
 
@@ -57,6 +77,24 @@ mod tests {
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
       self.as_mut().poll_shutdown(cx)
     }
+  }
+
+  struct ReportsPeerEof;
+
+  impl AsyncClose for ReportsPeerEof {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn peer_eof_kind(&self) -> Option<PeerEofKind> {
+      Some(PeerEofKind::SshChannelClose)
+    }
+  }
+
+  #[test]
+  fn pin_wrapper_preserves_peer_eof_diagnostics() {
+    let connection = Box::pin(ReportsPeerEof);
+    assert_eq!(connection.peer_eof_kind(), Some(PeerEofKind::SshChannelClose));
   }
 
   struct NeverClose;

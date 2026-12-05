@@ -272,7 +272,41 @@ impl ConnectReporter {
   }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TunnelCompletion {
+  pub stats: crate::tunnel::Stats,
+  pub peer_eof_kind: Option<crate::async_close::PeerEofKind>,
+}
+
+#[derive(Debug)]
+pub struct TunnelIoFailure {
+  pub error: crate::tunnel::CopyError,
+  pub peer_eof_kind: Option<crate::async_close::PeerEofKind>,
+}
+
 impl ConnectReporter {
+  fn peer_eof_label(kind: Option<crate::async_close::PeerEofKind>) -> &'static str {
+    match kind {
+      Some(crate::async_close::PeerEofKind::SshChannelEof) => "SSH CHANNEL_EOF",
+      Some(crate::async_close::PeerEofKind::SshChannelClose) => "SSH CHANNEL_CLOSE",
+      None => "protocol reason unavailable",
+    }
+  }
+
+  fn first_eof_label(
+    direction: crate::tunnel::Direction,
+    peer_eof_kind: Option<crate::async_close::PeerEofKind>,
+  ) -> &'static str {
+    match direction {
+      crate::tunnel::Direction::ClientToUpstream => "client read side (TCP EOF)",
+      crate::tunnel::Direction::UpstreamToClient => match peer_eof_kind {
+        Some(crate::async_close::PeerEofKind::SshChannelEof) => "upstream read side (SSH CHANNEL_EOF)",
+        Some(crate::async_close::PeerEofKind::SshChannelClose) => "upstream read side (SSH CHANNEL_CLOSE)",
+        None => "upstream read side (protocol reason unavailable)",
+      },
+    }
+  }
+
   /// A tunnelled connection ended having carried data in one direction only: the
   /// client sent `sent` bytes and the destination sent nothing back before the
   /// connection closed. For HTTPS this is exactly what a client reports as "TLS
@@ -284,7 +318,7 @@ impl ConnectReporter {
     conn_nr: u64,
     trace_id: u64,
     dst: &InetAddr,
-    sent: u64,
+    completion: TunnelCompletion,
     after: Duration,
   ) {
     let line = self
@@ -293,8 +327,10 @@ impl ConnectReporter {
       .unwrap()
       .on_failure(dst, Instant::now(), self.interval);
     let base = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {sent} bytes)",
-      human_duration(after)
+      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {} bytes; upstream read EOF: {})",
+      human_duration(after),
+      completion.stats.client_to_upstream,
+      Self::peer_eof_label(completion.peer_eof_kind)
     );
     match line {
       Some(FailureLine {
@@ -337,15 +373,17 @@ impl ConnectReporter {
     conn_nr: u64,
     trace_id: u64,
     dst: &InetAddr,
-    stats: crate::tunnel::Stats,
+    completion: TunnelCompletion,
     after: Duration,
   ) {
+    let stats = completion.stats;
+    let peer_eof_kind = completion.peer_eof_kind;
     if stats.upstream_to_client > 0 {
       self.got_any_reply(dst);
     }
     if stats.first_eof == crate::tunnel::Direction::UpstreamToClient && stats.client_to_upstream > 0 {
       if stats.upstream_to_client == 0 {
-        self.closed_without_reply(proto, conn_nr, trace_id, dst, stats.client_to_upstream, after);
+        self.closed_without_reply(proto, conn_nr, trace_id, dst, completion, after);
         return;
       }
       let line = self
@@ -353,8 +391,9 @@ impl ConnectReporter {
         .lock()
         .unwrap()
         .on_failure(dst, Instant::now(), self.interval);
+      let eof_source = Self::peer_eof_label(peer_eof_kind);
       let msg = format!(
-        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream half-closed first after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
+        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream->client read side reached EOF first ({eof_source}) after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
         human_duration(after),
         stats.client_to_upstream,
         stats.upstream_to_client
@@ -390,14 +429,18 @@ impl ConnectReporter {
       if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
         log::info!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream half-closed first after {}; client->upstream {} bytes, upstream->client {} bytes",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream->client read side reached EOF first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes",
+          Self::peer_eof_label(peer_eof_kind),
           human_duration(after), stats.client_to_upstream, stats.upstream_to_client
         );
       } else {
         log::debug!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; half-close order: {} first",
-          human_duration(after), stats.client_to_upstream, stats.upstream_to_client, stats.first_eof
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; first EOF observed from {}",
+          human_duration(after),
+          stats.client_to_upstream,
+          stats.upstream_to_client,
+          Self::first_eof_label(stats.first_eof, peer_eof_kind)
         );
       }
     }
@@ -413,8 +456,9 @@ impl ConnectReporter {
     trace_id: u64,
     dst: &InetAddr,
     after: Duration,
-    error: &crate::tunnel::CopyError,
+    failure: &TunnelIoFailure,
   ) {
+    let error = &failure.error;
     let line = self
       .tunnel_errors
       .lock()
@@ -432,12 +476,14 @@ impl ConnectReporter {
         _ => "the tunnel encountered an I/O error",
       }
     };
+    let first_eof = error.first_eof.map_or("not observed", |direction| {
+      Self::first_eof_label(direction, failure.peer_eof_kind)
+    });
     let mut msg = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF observed from: {:?}; copy stage: {} {}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF observed from: {first_eof}; copy stage: {} {}; I/O: {error}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,
-      error.first_eof,
       error
         .direction
         .map_or_else(|| "unknown".to_string(), |direction| direction.to_string()),

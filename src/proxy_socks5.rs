@@ -125,6 +125,7 @@ static REPLY_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPE
 /// down is a general proxy failure rather than anything about the destination.
 fn reply_error_for(e: &ConnectError) -> ReplyError {
   match e {
+    ConnectError::ShuttingDown => ReplyError::GeneralFailure,
     ConnectError::OpenTimeout { .. } | ConnectError::SetupTimeout { .. } | ConnectError::Suspended => {
       ReplyError::ConnectionTimeout
     }
@@ -283,8 +284,28 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
   let buffer_size = config.buffer_size;
   let started = Instant::now();
   match crate::tunnel::copy_bidirectional(&mut stream, &mut conn, buffer_size).await {
-    Ok(stats) => reporter.tunnel_completed("socks5", conn_nr, trace.id, &dst, stats, started.elapsed()),
-    Err(e) => reporter.tunnel_io_error("socks5", conn_nr, trace.id, &dst, started.elapsed(), &e),
+    Ok(stats) => reporter.tunnel_completed(
+      "socks5",
+      conn_nr,
+      trace.id,
+      &dst,
+      crate::connect_log::TunnelCompletion {
+        stats,
+        peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
+      },
+      started.elapsed(),
+    ),
+    Err(error) => reporter.tunnel_io_error(
+      "socks5",
+      conn_nr,
+      trace.id,
+      &dst,
+      started.elapsed(),
+      &crate::connect_log::TunnelIoFailure {
+        error,
+        peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
+      },
+    ),
   }
   close_conn(conn_nr, trace.id, conn).await;
 }
