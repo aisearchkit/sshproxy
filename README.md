@@ -43,19 +43,19 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 
 CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS and cannot read TLS alerts or certificate errors. It records the first half-close direction, bytes transferred in both directions, elapsed time, SSH-session invalidation, and TCP reset/EOF errors. A short upstream-first close is called out as a possible cause of a client-side TLS `UNEXPECTED_EOF`, without falsely claiming which network hop caused it.
 
-Every accepted SOCKS5 request and every HTTP forward/CONNECT request gets a process-wide `trace=<id>`. The same ID appears in proxy lifecycle logs, SSH channel-open logs (including slow and late replies), and tunnel completion/error logs. At the default `RUST_LOG=info`, opens taking at least 500 ms and all non-confirmation outcomes are recorded with separate russh round-trip, connector, and end-to-end request timings. Fast successful opens remain debug-level to avoid flooding normal logs. Use the trace ID to join the events for one request; use `/metrics` for fleet-wide latency and backlog trends.
+Every accepted SOCKS5 request and every HTTP forward/CONNECT request gets a process-wide `trace=<id>`. The same ID appears in proxy lifecycle logs, SSH channel-open logs (including slow and late replies), and tunnel completion/error logs. At `RUST_LOG=trace`, HTTP Forward logs the upstream response status when headers arrive, then records response-body completion with data-byte count and elapsed time; body read errors remain warnings, while a body dropped before end-of-stream is a debug diagnostic. These records distinguish receiving response headers from the upstream response body stream reaching its end; they do not claim that the downstream TCP socket has flushed every byte. At the default `RUST_LOG=info`, normal per-connection lifecycle records are suppressed; warnings and errors remain visible, as do slow SSH channel opens (500 ms or longer) and recovery events. Use `RUST_LOG=trace` to show every connection lifecycle stage, including successful HTTP CONNECT, SOCKS5, and HTTP Forward requests, response-body completion, and normal tunnel closure. Use the trace ID to join the events for one request; use `/metrics` for fleet-wide latency and backlog trends.
 Request and response headers, bodies, URL paths and query strings are not written to proxy logs. `Proxy-Authorization` is removed before forwarding; end-to-end `Authorization` and `Cookie` headers are forwarded without being logged. SSH private-key contents are never included in parser or authentication diagnostics.
 
-For more detail, run with `RUST_LOG=debug`:
+For full per-connection lifecycle details, run with `RUST_LOG=trace`:
 
 ```bash
-RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui
+RUST_LOG=trace sshproxy -c ~/sshproxy.yml --no-ui
 ```
 
 To keep a persistent diagnostic log while still printing to stderr, add `--log-file`:
 
 ```bash
-RUST_LOG=debug sshproxy -c ~/sshproxy.yml --no-ui --log-file ./logs/sshproxy.log
+RUST_LOG=trace sshproxy -c ~/sshproxy.yml --no-ui --log-file ./logs/sshproxy.log
 ```
 
 The directory is created automatically. Files are appended to and rotated daily in UTC;

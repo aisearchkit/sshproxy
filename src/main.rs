@@ -264,14 +264,15 @@ async fn main_with_result() -> Result<(), ExitCode> {
       (None, _) => {}
     }
     let ui = ui.clone();
-    // Use an unambiguous UTC timestamp. Local-time offset lookup relies on
-    // process-global timezone state on some platforms and is unsafe in multithreaded runtimes.
+    // Render wall-clock time in the machine's configured local timezone. If the
+    // platform cannot determine its offset, retain an explicit UTC timestamp.
     logger_builder.format(move |f, record| {
       let level_style = f.default_level_style(record.level());
       let result = writeln!(
         f,
         "[{} {level_style}{:<5}{level_style:#} {}] {}",
-        time::OffsetDateTime::now_utc()
+        time::OffsetDateTime::now_local()
+          .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
           .format(&time::format_description::well_known::Rfc3339)
           .unwrap_or_else(|_| "unknown-time".to_owned()),
         record.level(),

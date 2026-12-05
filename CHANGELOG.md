@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.14] — local timestamps and quieter connection diagnostics (2026-12-06)
+
+### Logging improvements
+
+- Format non-systemd log timestamps in the machine local timezone, including the UTC offset; fall back to explicit UTC if the platform cannot determine its local offset.
+- Suppress normal per-connection success/lifecycle records at the default `RUST_LOG=info`. Warnings, errors, recovery events, and slow SSH channel opens remain visible. Use `RUST_LOG=trace` for full connection lifecycle diagnostics.
+- HTTP Forward response-body completion is trace-level; response-body read failures remain warnings.
+
+### HTTP Forward response diagnostics
+- Log the upstream response status when headers arrive, then record upstream response-body stream completion, cumulative data bytes and elapsed time; report body read errors and response streams dropped before reaching end-of-stream. Keep the upstream task cancellation behavior unchanged and do not log request/response headers or payloads.
+
 ## [0.0.13] — SSH shutdown correctness and channel close diagnostics (2026-12-05)
 
 ### SSH Session shutdown and tunnel draining

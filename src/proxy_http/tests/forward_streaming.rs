@@ -68,6 +68,91 @@ async fn plain_http_forward_rewrites_request_and_streams_response_headers_and_bo
 }
 
 #[tokio::test]
+async fn empty_upstream_response_completes_without_waiting_for_a_body_frame() {
+  let (proxy_stream, mut upstream) = tokio::io::duplex(1024);
+  let connector = Arc::new(TestConnector::connected(proxy_stream));
+  let (addr, shutdown, server) = start_proxy(connector).await;
+  let upstream_task = tokio::spawn(async move {
+    let mut request = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+      let n = upstream.read(&mut buffer).await.unwrap();
+      assert!(n > 0);
+      request.extend_from_slice(&buffer[..n]);
+      if request.windows(4).any(|window| window == b"\r\n\r\n") {
+        break;
+      }
+    }
+    upstream
+      .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    // Close the upstream side so the response driver can observe EOF as well.
+  });
+
+  let mut client = TcpStream::connect(addr).await.unwrap();
+  client
+    .write_all(b"GET http://upstream.test/empty HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
+    .await
+    .unwrap();
+  let mut response = Vec::new();
+  tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+    .await
+    .expect("empty response should complete")
+    .unwrap();
+  assert!(
+    response.starts_with(b"HTTP/1.1 204"),
+    "{}",
+    String::from_utf8_lossy(&response)
+  );
+  upstream_task.await.unwrap();
+  stop_proxy(shutdown, server).await;
+}
+
+#[tokio::test]
+async fn truncated_upstream_response_body_is_forwarded_as_a_stream_error() {
+  let (proxy_stream, mut upstream) = tokio::io::duplex(1024);
+  let connector = Arc::new(TestConnector::connected(proxy_stream));
+  let (addr, shutdown, server) = start_proxy(connector).await;
+  let upstream_task = tokio::spawn(async move {
+    let mut request = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+      let n = upstream.read(&mut buffer).await.unwrap();
+      assert!(n > 0);
+      request.extend_from_slice(&buffer[..n]);
+      if request.windows(4).any(|window| window == b"\r\n\r\n") {
+        break;
+      }
+    }
+    upstream
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort")
+      .await
+      .unwrap();
+    // Dropping the upstream stream produces EOF before the declared body length.
+  });
+
+  let mut client = TcpStream::connect(addr).await.unwrap();
+  client
+    .write_all(b"GET http://upstream.test/truncated HTTP/1.1\r\nHost: upstream.test\r\n\r\n")
+    .await
+    .unwrap();
+  let mut response = Vec::new();
+  tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+    .await
+    .expect("truncated response should close the downstream stream")
+    .unwrap();
+  assert!(
+    response.starts_with(b"HTTP/1.1 200"),
+    "{}",
+    String::from_utf8_lossy(&response)
+  );
+  assert!(response.ends_with(b"short"), "{}", String::from_utf8_lossy(&response));
+  upstream_task.await.unwrap();
+  stop_proxy(shutdown, server).await;
+}
+
+#[tokio::test]
 async fn downstream_disconnect_aborts_the_upstream_response_driver() {
   let (proxy_stream, mut upstream) = tokio::io::duplex(1024);
   let connector = Arc::new(TestConnector::connected(proxy_stream));

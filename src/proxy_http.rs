@@ -297,7 +297,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     None => return Ok(simple_response(400, "Authority must be present")),
   };
   let trace = crate::trace::TraceContext::new();
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} http_connect request accepted: client={src} destination={dst}",
     trace.id
   );
@@ -327,7 +327,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     return Ok(simple_response(503, "Connection state unavailable"));
   };
   let buffer_size = config.buffer_size;
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} http_connect SSH tunnel established for {dst}; connect_elapsed={}",
     trace.id,
     crate::log_throttle::human_duration(connect_started.elapsed())
@@ -338,7 +338,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     let _tunnel_guard = tunnel_guard;
     match hyper::upgrade::on(req).await {
       Ok(upgraded) => {
-        log::info!(
+        log::trace!(
           "trace={} #{conn_nr} HTTP CONNECT client upgrade completed for {dst}; upgrade_wait={}; request_elapsed={}",
           trace.id,
           crate::log_throttle::human_duration(upgrade_started.elapsed()),

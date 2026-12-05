@@ -76,12 +76,23 @@ request admission, destination selection, SSH channel-open, client protocol repl
 tunnel termination. The trace ID is intentionally not a Prometheus label, avoiding
 high-cardinality time series.
 
-At `RUST_LOG=info`, SSH channel opens taking 500 ms or longer and all rejected/errored
-opens include separate timings for russh round-trip, connector elapsed time, and total
+At the default `RUST_LOG=info`, normal per-connection success records are suppressed.
+Warnings/errors, SSH recovery events, and channel opens taking 500 ms or longer remain
+visible; slow opens include separate russh round-trip, connector elapsed time, and total
 request elapsed time. The channel-open sequence number and SSH session generation are
 also logged. Late confirmations are explicitly logged and orphan channels are closed.
-Fast successful opens are debug-level; use `RUST_LOG=debug` when investigating local
-admission/scheduling details for those requests.
+Use `RUST_LOG=trace` to inspect the complete successful connection lifecycle, including
+fast channel opens and protocol-level request/response progress.
+
+For plain HTTP Forward requests, `RUST_LOG=trace` also exposes the upstream response
+lifecycle: `upstream response headers received` includes the HTTP status, while the terminal
+`upstream response body stream completed` record includes cumulative body data bytes, body
+elapsed time, and total response elapsed time. This records upstream body-stream completion,
+not a downstream TCP flush acknowledgement. A `upstream response body stream failed`
+warning means the upstream body stream returned an I/O/protocol error; `upstream response
+body stream dropped before end` at debug level means the downstream response body was
+abandoned or its handler was cancelled before end-of-stream. The latter does not by itself identify which downstream action
+caused the drop. No headers, body content, URL path, or query string are logged.
 
 For a slow trace, compare these intervals:
 

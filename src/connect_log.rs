@@ -417,7 +417,7 @@ impl ConnectReporter {
         if stats.upstream_to_client < 4096 && after < Duration::from_secs(5) {
           log::warn!(target: TARGET, "{msg}");
         } else {
-          log::info!(target: TARGET, "{msg}");
+          log::trace!(target: TARGET, "{msg}");
         }
       } else {
         log::debug!(target: TARGET, "{msg} (repeated early upstream close suppressed)");
@@ -427,7 +427,7 @@ impl ConnectReporter {
         self.got_reply(dst);
       }
       if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
-        log::info!(
+        log::trace!(
           target: TARGET,
           "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream->client read side reached EOF first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes",
           Self::peer_eof_label(peer_eof_kind),

@@ -72,7 +72,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
         };
         let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
         let trace = crate::trace::TraceContext::new();
-        log::info!(
+        log::trace!(
           "trace={} #{conn_nr}: accepted SOCKS5 TCP connection from {src}",
           trace.id
         );
@@ -233,7 +233,7 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       return;
     }
   };
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} socks5 request parsed: client={src} destination={dst}; negotiation_elapsed={}",
     trace.id,
     crate::log_throttle::human_duration(request_started.elapsed())
@@ -275,7 +275,7 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       return;
     }
   };
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} socks5 tunnel established for {dst}; connect_elapsed={}",
     trace.id,
     crate::log_throttle::human_duration(connect_started.elapsed())

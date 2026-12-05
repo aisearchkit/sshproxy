@@ -191,26 +191,86 @@ impl Drop for UpstreamTaskGuard {
   }
 }
 
-/// Keeps the upstream connection driver alive for the lifetime of a streamed
-/// response. If the downstream abandons the body, dropping this wrapper aborts the
+/// Records the streamed upstream response lifecycle and keeps its connection
+/// driver alive until the body ends. Dropping an unfinished body aborts the
 /// driver instead of leaving an orphaned task and SSH channel behind.
-pub(super) struct AbortOnDropBody<B> {
+pub(super) struct ResponseBody<B> {
   inner: Pin<Box<B>>,
   abort: Option<AbortHandle>,
+  trace_id: u64,
+  conn_nr: u64,
+  destination: String,
+  status: u16,
+  started_at: Instant,
+  request_started_at: Instant,
+  data_bytes: u64,
+  terminal: bool,
 }
 
-impl<B> AbortOnDropBody<B> {
-  pub(super) fn new(inner: B, abort: AbortHandle) -> Self {
+impl<B: HttpBody> ResponseBody<B> {
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn new(
+    inner: B,
+    abort: AbortHandle,
+    trace_id: u64,
+    conn_nr: u64,
+    destination: String,
+    status: u16,
+    request_started_at: Instant,
+  ) -> Self {
+    let started_at = Instant::now();
+    let terminal = inner.is_end_stream();
+    if terminal {
+      log::trace!(
+        "trace={} #{} http_forward upstream response body stream completed for {}; status={}; body_bytes=0; body_elapsed=0ms; response_total_elapsed={}",
+        trace_id,
+        conn_nr,
+        destination,
+        status,
+        crate::log_throttle::human_duration(request_started_at.elapsed())
+      );
+    }
     Self {
       inner: Box::pin(inner),
+      // Even an empty response body must retain the guard: an early upstream
+      // response can arrive while the request upload driver is still active.
+      // Dropping the response then still needs to abort that driver.
       abort: Some(abort),
+      trace_id,
+      conn_nr,
+      destination,
+      status,
+      started_at,
+      request_started_at,
+      data_bytes: 0,
+      terminal,
     }
+  }
+
+  fn log_completed(&mut self) {
+    if self.terminal {
+      return;
+    }
+    self.terminal = true;
+    log::trace!(
+      "trace={} #{} http_forward upstream response body stream completed for {}; status={}; body_bytes={}; body_elapsed={}; response_total_elapsed={}",
+      self.trace_id,
+      self.conn_nr,
+      self.destination,
+      self.status,
+      self.data_bytes,
+      crate::log_throttle::human_duration(self.started_at.elapsed()),
+      crate::log_throttle::human_duration(self.request_started_at.elapsed())
+    );
+    // The upstream connection driver has reached the end of the response body.
+    self.abort.take();
   }
 }
 
-impl<B> HttpBody for AbortOnDropBody<B>
+impl<B> HttpBody for ResponseBody<B>
 where
   B: HttpBody,
+  B::Error: std::fmt::Debug,
 {
   type Data = B::Data;
   type Error = B::Error;
@@ -218,9 +278,33 @@ where
   fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
     let this = self.get_mut();
     let result = this.inner.as_mut().poll_frame(cx);
-    if matches!(result, Poll::Ready(None)) {
-      // The upstream connection driver has reached the end of the response body.
-      this.abort.take();
+    match &result {
+      Poll::Ready(Some(Ok(frame))) => {
+        if let Some(data) = frame.data_ref() {
+          this.data_bytes = this.data_bytes.saturating_add(data.remaining() as u64);
+        }
+        // Some framed bodies (notably fixed Content-Length responses) become
+        // complete immediately after their final data frame and are not polled
+        // again for a separate `None` notification.
+        if this.inner.as_ref().get_ref().is_end_stream() {
+          this.log_completed();
+        }
+      }
+      Poll::Ready(Some(Err(error))) => {
+        this.terminal = true;
+        log::warn!(
+          "trace={} #{} http_forward upstream response body stream failed for {}; status={}; body_bytes={}; body_elapsed={}; response_total_elapsed={}; error={error:?}",
+          this.trace_id,
+          this.conn_nr,
+          this.destination,
+          this.status,
+          this.data_bytes,
+          crate::log_throttle::human_duration(this.started_at.elapsed()),
+          crate::log_throttle::human_duration(this.request_started_at.elapsed())
+        );
+      }
+      Poll::Ready(None) => this.log_completed(),
+      Poll::Pending => {}
     }
     result
   }
@@ -234,8 +318,20 @@ where
   }
 }
 
-impl<B> Drop for AbortOnDropBody<B> {
+impl<B> Drop for ResponseBody<B> {
   fn drop(&mut self) {
+    if !self.terminal {
+      log::debug!(
+        "trace={} #{} http_forward upstream response body stream dropped before end for {}; status={}; body_bytes={}; body_elapsed={}; response_total_elapsed={}",
+        self.trace_id,
+        self.conn_nr,
+        self.destination,
+        self.status,
+        self.data_bytes,
+        crate::log_throttle::human_duration(self.started_at.elapsed()),
+        crate::log_throttle::human_duration(self.request_started_at.elapsed())
+      );
+    }
     if let Some(abort) = self.abort.take() {
       abort.abort();
     }

@@ -1,27 +1,24 @@
-# sshproxy 0.0.13 — SSH shutdown correctness and channel close diagnostics
+# sshproxy 0.0.14 — local timestamps and quieter connection diagnostics
 
-sshproxy 0.0.13 hardens the SSH Session shutdown boundary, makes tunnel draining deterministic, and improves attribution of SSH channel EOF/close events.
+sshproxy 0.0.14 makes normal operation logs substantially quieter, preserves full connection lifecycle visibility on demand, and adds explicit HTTP Forward response-body diagnostics.
 
-## SSH Session shutdown and tunnel draining
+## Logging improvements
 
-- Close SSH tunnel admission atomically before listener shutdown; cancel in-flight Session/channel-open setup and reject later tunnel attempts without disturbing established streams.
-- Fix the admission shutdown notification race by subscribing before checking the closed state, ensuring shutdown cannot be missed while an admitted setup holds the read-side gate.
-- Stop reconnect attempts on shutdown, send explicit SSH `DISCONNECT` to the target Session and optional Jump Host after proxy tunnels drain, and wait for bounded disconnect callbacks.
-- Apply the existing 30-second hard shutdown deadline to both handled signals and unexpected listener-task exits. Remaining listeners retain their graceful drain path after an unexpected listener failure.
-- Add real OpenSSH coverage for pre-accepted SOCKS5 request rejection, active HTTP CONNECT/SOCKS5 drain, target/Jump Host disconnect callbacks, reconnect-backoff cancellation, and the 30-second forced-exit boundary.
+- Format ordinary log timestamps in the machine's configured local timezone and include the UTC offset; fall back to an explicit UTC timestamp if the local offset cannot be determined.
+- Suppress normal successful HTTP CONNECT, SOCKS5, HTTP Forward, and tunnel-completion lifecycle records at the default `RUST_LOG=info`. Warnings, errors, recovery events, and slow SSH channel opens remain visible.
+- Use `RUST_LOG=trace` to inspect the complete per-connection lifecycle, including successful protocol negotiation, tunnel establishment, HTTP response progress, and normal tunnel closure.
 
-## SSH channel close diagnostics
+## HTTP Forward response diagnostics
 
-- Preserve the distinction between SSH `CHANNEL_EOF` and `CHANNEL_CLOSE` as sideband metadata without changing AsyncRead semantics, queued-data draining, half-close propagation, or channel flow control.
-- Preserve the first observed SSH close message so a later `CHANNEL_CLOSE` cannot overwrite an earlier `CHANNEL_EOF` diagnostic.
-- Attribute the first EOF direction and SSH channel message separately from the TCP hop that initiated closure, for successful tunnel completion and I/O-error logs across HTTP CONNECT and SOCKS5.
+- Log the upstream response status when response headers arrive.
+- Track response-body data bytes and elapsed time, and report when the upstream response body stream completes.
+- Keep response-body read failures at warning level and log a debug diagnostic when a downstream response body is dropped before end-of-stream.
+- Preserve upstream task cancellation ownership and avoid logging request/response headers, body contents, URL paths, or query strings.
+- Add regression coverage for empty upstream responses and truncated response bodies.
 
 ## Validation and operational qualification
 
-- Application tests: 153/153 in debug and release; vendored russh tests: 199/199.
-- Clippy with warnings denied, formatting, dependency audit, debug/release builds, real OpenSSH integration and shutdown suites, systemd service smoke, native runtime smoke, and deployment/checksum tooling tests passed locally.
-- Local OpenSSH soak smoke completed with 16/16 tunnels and zero failures. These loopback results are not production SLO evidence.
+- This release retains the SSH shutdown/admission and channel EOF/close hardening from v0.0.13.
+- See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the current acceptance matrix. This release is not a production-readiness sign-off; production endpoint/credential validation, a representative multi-hour soak, production alert delivery, and a disposable-VM upgrade/rollback rehearsal remain separate acceptance requirements.
 
-**This release is not declared Production Ready.** Production SSH/Jump Host credentials and endpoints, target-host systemd validation, a production-equivalent 6–24 hour soak, numeric SLO acceptance, production alert delivery, and a separately provisioned disposable-VM upgrade/rollback rehearsal remain outstanding. See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.12...v0.0.13
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.13...v0.0.14

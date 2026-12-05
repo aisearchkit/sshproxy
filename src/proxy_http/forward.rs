@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 use crate::connector::Connector;
 use crate::inet_addr::InetAddrOptPort;
 
-use super::body_progress::{AbortOnDropBody, BodyCompletion, FlushSignalIo, RequestProgress, UpstreamTaskGuard};
+use super::body_progress::{BodyCompletion, FlushSignalIo, RequestProgress, ResponseBody, UpstreamTaskGuard};
 use super::*;
 
 pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
@@ -69,7 +69,7 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
   }
 
   let trace = crate::trace::TraceContext::new();
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} http_forward request: method={} client={src} destination={dst}",
     trace.id,
     req.method()
@@ -87,7 +87,7 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
     }
   };
 
-  log::info!(
+  log::trace!(
     "trace={} #{conn_nr} http_forward SSH tunnel established for {dst}; connect_elapsed={}",
     trace.id,
     crate::log_throttle::human_duration(connect_started.elapsed())
@@ -146,7 +146,7 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
       match body_result {
         Ok(Ok(body_completed_at)) => {
           body_flushed_at = Some(body_completed_at);
-          log::info!(
+          log::trace!(
             "trace={} #{conn_nr} http_forward request flushed to upstream transport for {dst}; request_send_elapsed={}",
             trace.id,
             crate::log_throttle::human_duration(body_completed_at.duration_since(request_started))
@@ -176,16 +176,17 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
 
   let upstream_response = match wait_result {
     RequestWait::Response(Ok(resp)) => {
+      let status = resp.status();
       if let Some(body_flushed_at) = body_flushed_at {
-        log::info!(
-          "trace={} #{conn_nr} http_forward upstream response headers received for {dst}; response_wait={}; request_elapsed={}",
+        log::trace!(
+          "trace={} #{conn_nr} http_forward upstream response headers received for {dst}; status={status}; response_wait={}; request_elapsed={}",
           trace.id,
           crate::log_throttle::human_duration(body_flushed_at.elapsed()),
           crate::log_throttle::human_duration(request_started.elapsed())
         );
       } else {
-        log::info!(
-          "trace={} #{conn_nr} http_forward upstream response arrived before request body flush for {dst}; request_elapsed={}",
+        log::trace!(
+          "trace={} #{conn_nr} http_forward upstream response arrived before request body flush for {dst}; status={status}; request_elapsed={}",
           trace.id,
           crate::log_throttle::human_duration(request_started.elapsed())
         );
@@ -224,6 +225,14 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
 
   let (mut parts, body) = upstream_response.into_parts();
   strip_hop_by_hop_headers(&mut parts.headers);
-  let body = AbortOnDropBody::new(body, upstream_guard.into_abort_handle());
+  let body = ResponseBody::new(
+    body,
+    upstream_guard.into_abort_handle(),
+    trace.id,
+    conn_nr,
+    dst.to_string(),
+    parts.status.as_u16(),
+    request_started,
+  );
   Response::from_parts(parts, body.boxed())
 }
