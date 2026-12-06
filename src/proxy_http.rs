@@ -31,7 +31,6 @@ use hyper::{Method, Request, Response, body};
 use hyper_util::rt::tokio::TokioIo;
 use tokio::net;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
@@ -93,140 +92,91 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
   connector: Arc<C>,
   metrics: Arc<Metrics>,
   reporter: Arc<ConnectReporter>,
-  mut shutdown: watch::Receiver<bool>,
+  shutdown: watch::Receiver<bool>,
 ) {
   let config = Arc::new(config);
   let next_conn_nr = AtomicU64::new(1);
   let background = TaskTracker::new();
-  let mut accept_backoff = Duration::from_millis(10);
-  let mut tasks = JoinSet::new();
-  loop {
-    let accepted = tokio::select! {
-      biased;
-      changed = shutdown.changed() => {
-        if changed.is_err() || *shutdown.borrow() { break; }
-        continue;
-      }
-      Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-        if let Err(error) = result { log::error!("HTTP connection task failed: {error}"); }
-        continue;
-      }
-      result = listener.accept() => result,
-    };
-    match accepted {
-      Ok((stream, src)) => {
-        accept_backoff = Duration::from_millis(10);
-        let permit = tokio::select! {
-          biased;
-          changed = shutdown.changed() => {
-            let _ = changed;
-            drop(stream);
-            break;
-          }
-          permit = config.connection_limit.clone().acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => { drop(stream); break; }
-          }
-        };
-        let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
-        log::debug!("#{conn_nr}: Accepted connection from {src}");
-        let _ = stream.set_nodelay(true);
-        let config = config.clone();
-        let connector = connector.clone();
-        let reporter = reporter.clone();
-        // One TCP connection can carry many HTTP requests (keep-alive), so the
-        // active-connection gauge is scoped to the whole spawned task -- one
-        // increment per accepted TCP connection, not per request handled on it.
-        let conn_guard = Arc::new(Mutex::new(Some(metrics.http_conn_started())));
-        let metrics = metrics.clone();
-        let task_background = background.clone();
-        let task_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-          let client_header_timeout = config.client_header_timeout;
-          let context = HttpContext {
-            conn_nr,
-            src,
-            config,
-            connector,
-            reporter,
-            metrics,
-            permit: Arc::new(Mutex::new(Some(permit))),
-            conn_guard,
-            background: task_background,
-          };
-          let mut builder = Builder::new();
+  let connection_background = background.clone();
+  let connection_shutdown = shutdown.clone();
+  let connection_limit = config.connection_limit.clone();
+
+  crate::proxy_listener::serve(
+    listener,
+    shutdown,
+    connection_limit,
+    "HTTP",
+    move |stream, src, permit| {
+      let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
+      log::debug!("#{conn_nr}: Accepted connection from {src}");
+      // Small writes (TLS handshakes, interactive traffic) shouldn't wait for Nagle.
+      let _ = stream.set_nodelay(true);
+      let context = HttpContext {
+        conn_nr,
+        src,
+        config: config.clone(),
+        connector: connector.clone(),
+        reporter: reporter.clone(),
+        metrics: metrics.clone(),
+        permit: Arc::new(Mutex::new(Some(permit))),
+        // The gauge follows the TCP connection, including an upgraded CONNECT task.
+        conn_guard: Arc::new(Mutex::new(Some(metrics.http_conn_started()))),
+        background: connection_background.clone(),
+      };
+      let task_shutdown = connection_shutdown.clone();
+      async move {
+        let client_header_timeout = context.config.client_header_timeout;
+        let mut builder = Builder::new();
+        builder
+          .timer(hyper_util::rt::TokioTimer::new())
+          .header_read_timeout(client_header_timeout)
+          .max_headers(100)
+          .max_header_size(64 * 1024);
+        let mut connection_shutdown = task_shutdown;
+        let mut connection = Box::pin(
           builder
-            .timer(hyper_util::rt::TokioTimer::new())
-            .header_read_timeout(client_header_timeout)
-            .max_headers(100)
-            .max_header_size(64 * 1024);
-          let mut connection_shutdown = task_shutdown;
-          let mut connection = Box::pin(
-            builder
-              .serve_connection(
-                TokioIo::new(stream),
-                service_fn(move |req| handle_request(context.clone(), req)),
-              )
-              .with_upgrades(),
-          );
-          let result = loop {
-            // A cloned watch receiver starts at the sender's current version. If the
-            // shutdown signal arrived between accept and this clone, `changed()` alone
-            // would wait for a *future* update and miss the already-true state.
-            if *connection_shutdown.borrow() {
-              connection.as_mut().graceful_shutdown();
-              break connection.await;
-            }
-            tokio::select! {
-              biased;
-              result = &mut connection => break result,
-              changed = connection_shutdown.changed() => {
-                if changed.is_err() || *connection_shutdown.borrow() {
-                  // Stop keep-alive reuse, but let the current request finish. If this
-                  // connection has already upgraded to CONNECT, Hyper has handed the
-                  // stream to the separately tracked tunnel task and is already done.
-                  connection.as_mut().graceful_shutdown();
-                  break connection.await;
-                }
+            .serve_connection(
+              TokioIo::new(stream),
+              service_fn(move |req| handle_request(context.clone(), req)),
+            )
+            .with_upgrades(),
+        );
+        let result = loop {
+          // A cloned watch receiver starts at the sender's current version. Check the
+          // value before awaiting changed() so a racing shutdown signal is not missed.
+          if *connection_shutdown.borrow() {
+            connection.as_mut().graceful_shutdown();
+            break connection.await;
+          }
+          tokio::select! {
+            biased;
+            result = &mut connection => break result,
+            changed = connection_shutdown.changed() => {
+              if changed.is_err() || *connection_shutdown.borrow() {
+                // Stop keep-alive reuse but let the current request finish. CONNECT
+                // upgrades are tracked separately and continue through the drain.
+                connection.as_mut().graceful_shutdown();
+                break connection.await;
               }
             }
-          };
-          if let Err(e) = result {
-            if e.is_timeout() {
-              // The only Hyper connection-level timeout configured here is
-              // `header_read_timeout`: an idle keep-alive peer did not begin its
-              // next request in time, or sent an incomplete header. This is a
-              // normal connection-reaping path, not an upstream/proxy failure.
-              log::debug!(
-                "#{conn_nr}: HTTP client header read timeout after {:?}; closing connection",
-                client_header_timeout
-              );
-            } else {
-              log::error!("#{conn_nr}: HTTP connection failed: {e}");
-            }
           }
-        });
-      }
-      Err(e) => {
-        log::error!(
-          "Failed to accept incoming HTTP connection: {e}; retrying in {}ms",
-          accept_backoff.as_millis()
-        );
-        tokio::select! {
-          _ = shutdown.changed() => break,
-          _ = tokio::time::sleep(accept_backoff) => {},
+        };
+        if let Err(error) = result {
+          if error.is_timeout() {
+            log::debug!(
+              "#{conn_nr}: HTTP client header read timeout after {:?}; closing connection",
+              client_header_timeout
+            );
+          } else {
+            log::error!("#{conn_nr}: HTTP connection failed: {error}");
+          }
         }
-        accept_backoff = accept_backoff.saturating_mul(2).min(Duration::from_secs(1));
       }
-    };
-  }
-  // Stop accepting immediately; existing connection tasks are drained below.
-  drop(listener);
-  while let Some(result) = tasks.join_next().await {
-    if let Err(error) = result {
-      log::error!("HTTP connection task failed during shutdown: {error}");
-    }
-  }
+    },
+  )
+  .await;
+
+  // Upgraded CONNECT streams outlive their Hyper connection and are tracked separately.
   background.close();
   background.wait().await;
 }

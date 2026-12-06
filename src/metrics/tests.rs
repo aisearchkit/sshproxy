@@ -1,6 +1,24 @@
 use super::*;
 use tokio::net::TcpListener;
 
+#[test]
+fn poisoned_destination_callback_runs_without_holding_registration_lock() {
+  let metrics = Metrics::new();
+  let weak = Arc::downgrade(&metrics);
+  metrics.set_poisoned_destinations_source(move || {
+    // Re-registering from inside the callback would deadlock if Metrics invoked it
+    // while holding the registration mutex.
+    if let Some(metrics) = weak.upgrade() {
+      metrics.set_poisoned_destinations_source(|| 7);
+    }
+    3
+  });
+
+  assert_eq!(metrics.snapshot().ssh_poisoned, 3);
+  assert!(metrics.render().contains("sshproxy_ssh_poisoned_destinations 7"));
+  assert_eq!(metrics.snapshot().ssh_poisoned, 7);
+}
+
 #[cfg(test)]
 mod endpoint_tests {
   use super::*;

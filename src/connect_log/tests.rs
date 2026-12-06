@@ -148,33 +148,54 @@ fn tracked_destinations_stay_bounded() {
 fn peer_eof_diagnostics_keep_ssh_eof_and_close_distinct() {
   assert_eq!(
     ConnectReporter::peer_eof_label(Some(crate::async_close::PeerEofKind::SshChannelEof)),
-    "SSH CHANNEL_EOF"
+    "SSH channel EOF"
   );
   assert_eq!(
     ConnectReporter::peer_eof_label(Some(crate::async_close::PeerEofKind::SshChannelClose)),
-    "SSH CHANNEL_CLOSE"
+    "SSH channel close"
   );
-  assert_eq!(ConnectReporter::peer_eof_label(None), "protocol reason unavailable");
+  assert_eq!(ConnectReporter::peer_eof_label(None), "SSH close reason unavailable");
 }
 
 #[test]
 fn first_eof_diagnostics_identify_the_observed_read_side_and_ssh_message() {
   assert_eq!(
     ConnectReporter::first_eof_label(crate::tunnel::Direction::ClientToUpstream, None),
-    "client read side (TCP EOF)"
+    "client finished sending (TCP half-close)"
   );
   assert_eq!(
     ConnectReporter::first_eof_label(
       crate::tunnel::Direction::UpstreamToClient,
       Some(crate::async_close::PeerEofKind::SshChannelEof),
     ),
-    "upstream read side (SSH CHANNEL_EOF)"
+    "upstream finished sending (SSH channel EOF)"
   );
   assert_eq!(
     ConnectReporter::first_eof_label(
       crate::tunnel::Direction::UpstreamToClient,
       Some(crate::async_close::PeerEofKind::SshChannelClose),
     ),
-    "upstream read side (SSH CHANNEL_CLOSE)"
+    "upstream finished sending (SSH channel close)"
   );
+}
+
+#[test]
+fn short_upstream_response_warning_heuristic_has_explicit_boundaries() {
+  let stats = crate::tunnel::Stats {
+    client_to_upstream: 2744,
+    upstream_to_client: 4095,
+    first_eof: crate::tunnel::Direction::UpstreamToClient,
+  };
+  assert!(is_suspicious_short_upstream_response(
+    stats,
+    Duration::from_millis(4999)
+  ));
+  assert!(!is_suspicious_short_upstream_response(
+    crate::tunnel::Stats {
+      upstream_to_client: 4096,
+      ..stats
+    },
+    Duration::from_millis(100),
+  ));
+  assert!(!is_suspicious_short_upstream_response(stats, Duration::from_secs(5)));
 }

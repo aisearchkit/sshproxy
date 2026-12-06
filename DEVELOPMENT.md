@@ -109,12 +109,13 @@ Regression coverage must include: close racing with an admitted channel-open; ca
 | `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, cancellation boundary, late-channel cleanup and panic supervision |
 | `src/ssh_connector/channel/connection.rs` | `ChannelConn` AsyncRead/AsyncWrite, session invalidation and bounded channel close |
 | `src/ssh_connector/pending.rs` | Globally bounded pending opens scoped by SSH Session generation and per-attempt lifecycle, destination poison/cooldown and recovery probes |
-| `src/proxy_http.rs`, `src/proxy_http/tests/` | HTTP listener, request dispatch, CONNECT upgrade, shared helpers, and tests grouped by lifecycle, request-send/response deadlines, streaming and CONNECT |
+| `src/proxy_listener.rs` | Shared HTTP/SOCKS5 TCP accept lifecycle, aggregate connection admission, task supervision, accept backoff and listener drain |
+| `src/proxy_http.rs`, `src/proxy_http/tests/` | HTTP request dispatch, CONNECT upgrade, protocol-specific connection lifecycle, and tests grouped by lifecycle, request-send/response deadlines, streaming and CONNECT |
 | `src/proxy_http/forward.rs`, `body_progress.rs` | Plain HTTP upstream forwarding, request flush tracking and upstream-task cancellation ownership |
-| `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel |
+| `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel and protocol-specific connection lifecycle |
 | `src/tunnel.rs`, `src/tunnel/tests.rs` | Full-duplex copying, backpressure, half-close and directional-copy regression tests |
 | `src/async_close.rs` | Bounded close handshake and optional peer EOF diagnostic metadata |
-| `src/connect_log.rs`, `src/metrics.rs`, `src/metrics/server.rs` | Connection reporting, metric state and the metrics HTTP endpoint |
+| `src/connect_log.rs`, `src/metrics.rs`, `src/metrics/server.rs` | Connection reporting, independently rate-limited failure classes, metric state and the metrics HTTP endpoint |
 | `src/trace.rs` | Process-wide request IDs and async task-local correlation context |
 | `src/ui.rs`, `src/ui/render.rs` | Terminal lifecycle/log integration and pure status-bar rendering |
 

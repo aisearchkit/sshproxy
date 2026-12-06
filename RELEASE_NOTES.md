@@ -1,24 +1,33 @@
-# sshproxy 0.0.14 — local timestamps and quieter connection diagnostics
+# sshproxy 0.0.15 — listener lifecycle and diagnostics refactoring
 
-sshproxy 0.0.14 makes normal operation logs substantially quieter, preserves full connection lifecycle visibility on demand, and adds explicit HTTP Forward response-body diagnostics.
+sshproxy 0.0.15 consolidates shared proxy lifecycle code, reduces metrics scrape overhead, clarifies normal tunnel completion logs, and makes connection failure tracking easier to maintain without changing proxy protocol behavior.
 
 ## Logging improvements
 
-- Format ordinary log timestamps in the machine's configured local timezone and include the UTC offset; fall back to an explicit UTC timestamp if the local offset cannot be determined.
-- Suppress normal successful HTTP CONNECT, SOCKS5, HTTP Forward, and tunnel-completion lifecycle records at the default `RUST_LOG=info`. Warnings, errors, recovery events, and slow SSH channel opens remain visible.
-- Use `RUST_LOG=trace` to inspect the complete per-connection lifecycle, including successful protocol negotiation, tunnel establishment, HTTP response progress, and normal tunnel closure.
+- Describe normal tunnel half-closes as the client or upstream finishing its send direction instead of foregrounding the low-level EOF event.
+- Move successful tunnel-completion summaries from DEBUG to TRACE, keeping `RUST_LOG=debug` focused on actionable diagnostics.
+- Preserve no-reply, suspicious short-response, reset, and tunnel I/O failure diagnostics.
 
-## HTTP Forward response diagnostics
+## Runtime and metrics
 
-- Log the upstream response status when response headers arrive.
-- Track response-body data bytes and elapsed time, and report when the upstream response body stream completes.
-- Keep response-body read failures at warning level and log a debug diagnostic when a downstream response body is dropped before end-of-stream.
-- Preserve upstream task cancellation ownership and avoid logging request/response headers, body contents, URL paths, or query strings.
-- Add regression coverage for empty upstream responses and truncated response bodies.
+- Reuse the process metrics collector between scrapes and refresh only the current process RSS.
+- Invoke the poisoned-destination count callback outside the metrics registration lock.
+- Share the process drain sequence between signal-driven shutdown and unexpected listener exit, retaining the 30-second hard deadline.
+
+## Proxy listener lifecycle
+
+- Share TCP accept, aggregate connection admission, task supervision, accept-error backoff, and graceful drain between HTTP and SOCKS5.
+- Keep protocol-specific handling, HTTP CONNECT upgrade ownership, and SOCKS5 negotiation separate.
+- Add tests for connection admission and shutdown draining.
+
+## Connection reporting
+
+- Encapsulate per-destination failure tracking while keeping open failures, no-reply closes, and established-tunnel I/O errors isolated.
+- Make the short upstream response warning heuristic explicit and cover its boundaries.
 
 ## Validation and operational qualification
 
-- This release retains the SSH shutdown/admission and channel EOF/close hardening from v0.0.13.
-- See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the current acceptance matrix. This release is not a production-readiness sign-off; production endpoint/credential validation, a representative multi-hour soak, production alert delivery, and a disposable-VM upgrade/rollback rehearsal remain separate acceptance requirements.
+- The release keeps the existing SSH Session/channel lifecycle and protocol behavior unchanged.
+- See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the acceptance matrix. This release is not a production-readiness sign-off; production endpoint/credential validation, a representative multi-hour soak, production alert delivery, and a disposable-VM upgrade/rollback rehearsal remain separate acceptance requirements.
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.13...v0.0.14
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.14...v0.0.15

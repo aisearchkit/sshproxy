@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.15] — lifecycle and diagnostics refactoring (2026-12-06)
+
+### Logging improvements
+
+- Describe normal tunnel half-closes as the client or upstream finishing its send direction, rather than foregrounding the low-level EOF event.
+- Emit successful tunnel-completion summaries at TRACE, so RUST_LOG=debug focuses on actionable diagnostics instead of routine connection endings.
+- Keep no-reply closures, suspicious short upstream responses, resets, and other tunnel I/O failures distinguishable and visible at their existing diagnostic levels; do not change tunnel or half-close behavior.
+
+### Runtime and metrics
+
+- Reuse the process metrics collector between Prometheus scrapes and refresh only the current process RSS.
+- Clone the poisoned-destination metrics callback under its registration lock, then invoke it after releasing the lock to avoid calling connector code while holding an internal metrics lock.
+- Share the shutdown drain sequence between signal-driven shutdown and unexpected listener exit while retaining the existing 30-second hard deadline and exit policies.
+
+### Proxy listener lifecycle
+
+- Extract the common HTTP/SOCKS5 TCP accept loop, connection-limit admission, task supervision, accept-error backoff, and graceful listener drain into `proxy_listener.rs`.
+- Keep HTTP CONNECT/Forward and SOCKS5 protocol handling separate; preserve HTTP upgrade task tracking and permit ownership.
+- Add regression tests for shared listener shutdown draining and aggregate connection-limit admission.
+
+### Connection reporting
+
+- Encapsulate the repeated per-destination failure/backoff state operations in an independent tracker without merging failure classes or changing their rate limits.
+- Make the short-upstream-response warning heuristic explicit and test its byte/time boundaries.
+
+### Validation
+
+- Add regression coverage for reentrant poisoned-destination metrics callbacks and the shared proxy listener lifecycle.
+- Preserve existing protocol, SSH admission, Session lifecycle, tunnel half-close, and 30-second shutdown behavior.
+
 ## [0.0.14] — local timestamps and quieter connection diagnostics (2026-12-06)
 
 ### Logging improvements

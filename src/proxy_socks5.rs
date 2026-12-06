@@ -14,7 +14,6 @@ use fast_socks5::util::target_addr::TargetAddr;
 use fast_socks5::{ReplyError, Socks5Command};
 use tokio::net::{self, TcpStream};
 use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::async_close::{self, AsyncClose};
@@ -36,87 +35,40 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
   connector: Arc<C>,
   metrics: Arc<Metrics>,
   reporter: Arc<ConnectReporter>,
-  mut shutdown: watch::Receiver<bool>,
+  shutdown: watch::Receiver<bool>,
 ) {
   let config = Arc::new(config);
   let next_conn_nr = AtomicU64::new(1);
-  let mut accept_backoff = Duration::from_millis(10);
-  let mut tasks = JoinSet::new();
-  loop {
-    let accepted = tokio::select! {
-      biased;
-      changed = shutdown.changed() => {
-        if changed.is_err() || *shutdown.borrow() { break; }
-        continue;
+  let connection_limit = config.connection_limit.clone();
+
+  crate::proxy_listener::serve(
+    listener,
+    shutdown,
+    connection_limit,
+    "SOCKS5",
+    move |stream, src, permit| {
+      let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
+      let trace = crate::trace::TraceContext::new();
+      log::trace!(
+        "trace={} #{conn_nr}: accepted SOCKS5 TCP connection from {src}",
+        trace.id
+      );
+      // Small writes (TLS handshakes, interactive traffic) shouldn't wait for Nagle.
+      let _ = stream.set_nodelay(true);
+      let request = RequestMeta { conn_nr, trace, src };
+      let config = config.clone();
+      let connector = connector.clone();
+      let reporter = reporter.clone();
+      let conn_guard = metrics.socks5_conn_started();
+      let metrics = metrics.clone();
+      async move {
+        let _permit = permit;
+        handle_request(request, config, stream, connector, reporter, metrics).await;
+        drop(conn_guard);
       }
-      Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-        if let Err(error) = result { log::error!("SOCKS5 connection task failed: {error}"); }
-        continue;
-      }
-      result = listener.accept() => result,
-    };
-    match accepted {
-      Ok((stream, src)) => {
-        accept_backoff = Duration::from_millis(10);
-        let permit = tokio::select! {
-          biased;
-          changed = shutdown.changed() => {
-            let _ = changed;
-            drop(stream);
-            break;
-          }
-          permit = config.connection_limit.clone().acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => { drop(stream); break; }
-          }
-        };
-        let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
-        let trace = crate::trace::TraceContext::new();
-        log::trace!(
-          "trace={} #{conn_nr}: accepted SOCKS5 TCP connection from {src}",
-          trace.id
-        );
-        // Small writes (TLS handshakes, interactive traffic) shouldn't wait for Nagle.
-        let _ = stream.set_nodelay(true);
-        let config = config.clone();
-        let connector = connector.clone();
-        let reporter = reporter.clone();
-        let conn_guard = metrics.socks5_conn_started();
-        let metrics = metrics.clone();
-        tasks.spawn(async move {
-          let _permit = permit;
-          handle_request(
-            RequestMeta { conn_nr, trace, src },
-            config,
-            stream,
-            connector,
-            reporter,
-            metrics,
-          )
-          .await;
-          drop(conn_guard); // held for the connection's whole lifetime, not just to construct it
-        });
-      }
-      Err(e) => {
-        log::error!(
-          "Failed to accept incoming SOCKS5 connection: {e}; retrying in {}ms",
-          accept_backoff.as_millis()
-        );
-        tokio::select! {
-          _ = shutdown.changed() => break,
-          _ = tokio::time::sleep(accept_backoff) => {},
-        }
-        accept_backoff = accept_backoff.saturating_mul(2).min(Duration::from_secs(1));
-      }
-    }
-  }
-  // Stop accepting immediately; existing connection tasks are drained below.
-  drop(listener);
-  while let Some(result) = tasks.join_next().await {
-    if let Err(error) = result {
-      log::error!("SOCKS5 connection task failed during shutdown: {error}");
-    }
-  }
+    },
+  )
+  .await;
 }
 
 static REPLY_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));

@@ -10,6 +10,7 @@ mod log_throttle;
 mod logging;
 mod metrics;
 mod proxy_http;
+mod proxy_listener;
 mod proxy_socks5;
 mod ssh_connector;
 mod trace;
@@ -111,6 +112,35 @@ fn buffer_budget_within_limit(max_connections: usize, buffer_size: usize) -> boo
     .checked_mul(buffer_size)
     .and_then(|bytes| bytes.checked_mul(2))
     .is_some_and(|bytes| bytes <= MAX_TUNNEL_BUFFER_BUDGET)
+}
+
+#[derive(Clone, Copy)]
+enum ShutdownCause {
+  Signal,
+  ListenerExit,
+}
+
+impl ShutdownCause {
+  fn listener_failure_message(self) -> &'static str {
+    match self {
+      Self::Signal => "Listener task failed during shutdown",
+      Self::ListenerExit => "Listener task failed while stopping after an unexpected exit",
+    }
+  }
+}
+
+/// Shared drain sequence for both a handled shutdown signal and an unexpected
+/// listener exit. The caller owns the process-wide deadline and hard-exit policy.
+async fn drain_runtime(connector: &ssh_connector::Connector, servers: &mut JoinSet<()>, cause: ShutdownCause) {
+  // This barrier ensures every channel-open/reconnect operation admitted before
+  // shutdown has finished before the proxy listeners and established tunnels drain.
+  connector.wait_for_tunnel_setups().await;
+  while let Some(result) = servers.join_next().await {
+    if let Err(error) = result {
+      log::error!("{}: {error}", cause.listener_failure_message());
+    }
+  }
+  connector.shutdown().await;
 }
 
 async fn main_with_result() -> Result<(), ExitCode> {
@@ -482,16 +512,11 @@ async fn main_with_result() -> Result<(), ExitCode> {
       log::info!("Shutting down; stopping listeners and draining active connections (30s deadline)");
       connector.begin_shutdown();
       let _ = shutdown_tx.send(true);
-      let drained = tokio::time::timeout(Duration::from_secs(30), async {
-        // The admission flag is visible immediately; this barrier waits for every
-        // channel-open/reconnect operation that entered before shutdown. Once it
-        // returns, no further SSH channel can be created.
-        connector.wait_for_tunnel_setups().await;
-        while let Some(result) = servers.join_next().await {
-          if let Err(error) = result { log::error!("Listener task failed during shutdown: {error}"); }
-        }
-        connector.shutdown().await;
-      }).await;
+      let drained = tokio::time::timeout(
+        Duration::from_secs(30),
+        drain_runtime(&connector, &mut servers, ShutdownCause::Signal),
+      )
+      .await;
       if drained.is_err() {
         report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
         log::warn!("Graceful shutdown deadline exceeded; aborting remaining connections and exiting process");
@@ -515,18 +540,13 @@ async fn main_with_result() -> Result<(), ExitCode> {
       }
       connector.begin_shutdown();
       let _ = shutdown_tx.send(true);
-      let drained = tokio::time::timeout(Duration::from_secs(30), async {
-        // Let the remaining listeners use the same graceful connection-drain path
-        // as a handled signal. Aborting their parent tasks would detach HTTP upgrade
-        // tasks from their TaskTracker and bypass the process-wide drain deadline.
-        connector.wait_for_tunnel_setups().await;
-        while let Some(result) = servers.join_next().await {
-          if let Err(error) = result {
-            log::error!("Listener task failed while stopping after an unexpected exit: {error}");
-          }
-        }
-        connector.shutdown().await;
-      })
+      // Remaining listeners use the same graceful connection-drain path as a
+      // handled signal. Aborting their parent tasks would detach HTTP upgrade tasks
+      // from their TaskTracker and bypass the process-wide drain deadline.
+      let drained = tokio::time::timeout(
+        Duration::from_secs(30),
+        drain_runtime(&connector, &mut servers, ShutdownCause::ListenerExit),
+      )
       .await;
       if drained.is_err() {
         report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());

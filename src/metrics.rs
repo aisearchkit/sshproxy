@@ -10,8 +10,8 @@
 //! have made those visible in real time instead.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -75,7 +75,7 @@ pub struct Metrics {
   http_total: AtomicU64,
   http_failed: AtomicU64,
   ssh_session_up: AtomicBool,
-  ssh_session_established_at: std::sync::Mutex<Option<Instant>>,
+  ssh_session_established_at: Mutex<Option<Instant>>,
   ssh_session_established_before: AtomicBool,
   ssh_reconnects_total: AtomicU64,
   /// Sessions established so far, first one included (the session number shown in the UI).
@@ -83,14 +83,14 @@ pub struct Metrics {
   /// Failed connection attempts since the last time a session was up.
   ssh_connect_failures: AtomicU32,
   /// When `ssh_session_up` last changed (process start until the first session).
-  ssh_state_since: std::sync::Mutex<Instant>,
+  ssh_state_since: Mutex<Instant>,
   /// Payload bytes sent into / received from the SSH tunnel by all proxied connections.
   tx_bytes: AtomicU64,
   rx_bytes: AtomicU64,
   /// Evaluated at scrape time: entries in the connector's poison list stay around
   /// after their cooldown ends (to escalate a repeat offender), so a counter updated
   /// only on changes would keep reporting expired ones.
-  ssh_poisoned_destinations: std::sync::Mutex<Option<Box<dyn Fn() -> usize + Send + Sync>>>,
+  ssh_poisoned_destinations: Mutex<Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
   ssh_channel_open_in_flight: AtomicI64,
   ssh_channel_open_started_total: AtomicU64,
   ssh_channel_open_confirmed_total: AtomicU64,
@@ -123,12 +123,12 @@ impl Metrics {
       http_total: AtomicU64::new(0),
       http_failed: AtomicU64::new(0),
       ssh_session_up: AtomicBool::new(false),
-      ssh_session_established_at: std::sync::Mutex::new(None),
+      ssh_session_established_at: Mutex::new(None),
       ssh_session_established_before: AtomicBool::new(false),
       ssh_reconnects_total: AtomicU64::new(0),
       ssh_sessions_total: AtomicU64::new(0),
       ssh_connect_failures: AtomicU32::new(0),
-      ssh_state_since: std::sync::Mutex::new(Instant::now()),
+      ssh_state_since: Mutex::new(Instant::now()),
       tx_bytes: AtomicU64::new(0),
       rx_bytes: AtomicU64::new(0),
       ssh_poisoned_destinations: std::sync::Mutex::new(None),
@@ -262,12 +262,7 @@ impl Metrics {
       ssh_state_for: self.ssh_state_since.lock().unwrap().elapsed(),
       ssh_sessions_total: self.ssh_sessions_total.load(ORD),
       ssh_connect_failures: self.ssh_connect_failures.load(ORD),
-      ssh_poisoned: self
-        .ssh_poisoned_destinations
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map_or(0, |f| f()),
+      ssh_poisoned: self.poisoned_destinations_count(),
       socks5: conn(&self.socks5_active, &self.socks5_total, &self.socks5_failed),
       http: conn(&self.http_active, &self.http_total, &self.http_failed),
       tx_bytes: self.tx_bytes.load(ORD),
@@ -278,7 +273,15 @@ impl Metrics {
 
   /// Registers how to count the destinations that are blocked *right now*.
   pub fn set_poisoned_destinations_source(&self, source: impl Fn() -> usize + Send + Sync + 'static) {
-    *self.ssh_poisoned_destinations.lock().unwrap() = Some(Box::new(source));
+    *self.ssh_poisoned_destinations.lock().unwrap() = Some(Arc::new(source));
+  }
+
+  /// Clone the callback while holding the registration lock, then invoke it after
+  /// releasing the lock. The callback belongs to the connector and must never run
+  /// while Metrics' internal registration lock is held.
+  fn poisoned_destinations_count(&self) -> usize {
+    let source = self.ssh_poisoned_destinations.lock().unwrap().clone();
+    source.map_or(0, |source| source())
   }
 
   pub(crate) fn render(&self) -> String {
@@ -294,12 +297,7 @@ impl Metrics {
       0.0
     };
 
-    let poisoned_now = self
-      .ssh_poisoned_destinations
-      .lock()
-      .unwrap()
-      .as_ref()
-      .map_or(0, |f| f());
+    let poisoned_now = self.poisoned_destinations_count();
 
     let mut out = String::new();
     let write_metric = |out: &mut String, name: &str, help: &str, kind: &str, value: String| {
@@ -512,16 +510,19 @@ impl Metrics {
 }
 
 pub fn process_resident_memory_bytes() -> Option<u64> {
+  static SYSTEM: OnceLock<Option<Mutex<System>>> = OnceLock::new();
+
   let pid = sysinfo::get_current_pid().ok()?;
-  // Refresh just this one process (memory only) rather than scanning every process
-  // and every system component, which is what `new_all` + `refresh_all` did per scrape.
-  let mut sys = System::new().ok()?;
-  sys.refresh_processes_specifics(
+  // Reuse sysinfo's process table between scrapes. Refresh only this process and
+  // only its memory; constructing a new System on every /metrics request is wasteful.
+  let system = SYSTEM.get_or_init(|| System::new().ok().map(Mutex::new)).as_ref()?;
+  let mut system = system.lock().ok()?;
+  system.refresh_processes_specifics(
     ProcessesToUpdate::Some(&[pid]),
     true,
     ProcessRefreshKind::nothing().with_memory(),
   );
-  sys.process(pid).map(|p| p.memory())
+  system.process(pid).map(|process| process.memory())
 }
 
 #[cfg(test)]

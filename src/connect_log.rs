@@ -45,6 +45,12 @@ const MAX_BACKOFF_DOUBLINGS: u32 = 4;
 /// Upper bound on remembered destinations; stale entries are pruned first.
 const MAX_TRACKED_DESTINATIONS: usize = 256;
 
+/// A small, fast upstream response after the client has begun sending is suspicious
+/// for TLS CONNECT traffic. Keep this heuristic explicit and independently testable.
+fn is_suspicious_short_upstream_response(stats: crate::tunnel::Stats, after: Duration) -> bool {
+  stats.upstream_to_client < 4096 && after < Duration::from_secs(5)
+}
+
 struct DestinationStreak {
   failures: u32,
   first_at: Instant,
@@ -183,15 +189,35 @@ impl State {
   }
 }
 
+/// Independent per-destination failure history. Separate trackers intentionally
+/// prevent one failure class from resetting or rate-limiting another.
+struct FailureTracker(Mutex<State>);
+
+impl FailureTracker {
+  fn new() -> Self {
+    Self(Mutex::new(State::default()))
+  }
+
+  fn failure(&self, dst: &InetAddr, now: Instant, interval: Duration) -> Option<FailureLine> {
+    self.0.lock().unwrap().on_failure(dst, now, interval)
+  }
+
+  fn success(&self, dst: &InetAddr, now: Instant, interval: Duration) -> Option<Recovery> {
+    self.0.lock().unwrap().on_success(dst, now, interval)
+  }
+
+  fn clear(&self, dst: &InetAddr) {
+    self.0.lock().unwrap().per_destination.remove(dst);
+  }
+}
+
 pub struct ConnectReporter {
   interval: Duration,
-  state: Mutex<State>,
-  /// Same per-destination policy, for connections that were established but then
-  /// closed without a single byte coming back (kept apart so the two kinds of problem
-  /// don't reset or crowd out each other).
-  empty_closes: Mutex<State>,
-  /// Errors after a tunnel was established (kept separate from open failures).
-  tunnel_errors: Mutex<State>,
+  state: FailureTracker,
+  /// Kept separate so no-reply closes do not reset or rate-limit open failures.
+  empty_closes: FailureTracker,
+  /// Errors after a tunnel was established are tracked independently as well.
+  tunnel_errors: FailureTracker,
 }
 
 fn append_repeat_details(
@@ -220,19 +246,15 @@ impl ConnectReporter {
   pub fn new(interval: Duration) -> ConnectReporter {
     ConnectReporter {
       interval,
-      state: Mutex::new(State::default()),
-      empty_closes: Mutex::new(State::default()),
-      tunnel_errors: Mutex::new(State::default()),
+      state: FailureTracker::new(),
+      empty_closes: FailureTracker::new(),
+      tunnel_errors: FailureTracker::new(),
     }
   }
 
   /// A connection to `dst` was established through the tunnel.
   pub fn success(&self, dst: &InetAddr) {
-    let recovery = self
-      .state
-      .lock()
-      .unwrap()
-      .on_success(dst, Instant::now(), self.interval);
+    let recovery = self.state.success(dst, Instant::now(), self.interval);
     if let Some(Recovery { failures, over }) = recovery {
       log::info!(
         target: TARGET,
@@ -244,11 +266,7 @@ impl ConnectReporter {
 
   /// Opening a connection to `dst` failed. `proto` is `"socks5"` or `"http"`.
   pub fn failure(&self, proto: &str, conn_nr: u64, trace_id: u64, dst: &InetAddr, err: &ConnectError) {
-    let line = self
-      .state
-      .lock()
-      .unwrap()
-      .on_failure(dst, Instant::now(), self.interval);
+    let line = self.state.failure(dst, Instant::now(), self.interval);
     match line {
       Some(FailureLine {
         failures,
@@ -287,9 +305,9 @@ pub struct TunnelIoFailure {
 impl ConnectReporter {
   fn peer_eof_label(kind: Option<crate::async_close::PeerEofKind>) -> &'static str {
     match kind {
-      Some(crate::async_close::PeerEofKind::SshChannelEof) => "SSH CHANNEL_EOF",
-      Some(crate::async_close::PeerEofKind::SshChannelClose) => "SSH CHANNEL_CLOSE",
-      None => "protocol reason unavailable",
+      Some(crate::async_close::PeerEofKind::SshChannelEof) => "SSH channel EOF",
+      Some(crate::async_close::PeerEofKind::SshChannelClose) => "SSH channel close",
+      None => "SSH close reason unavailable",
     }
   }
 
@@ -298,11 +316,11 @@ impl ConnectReporter {
     peer_eof_kind: Option<crate::async_close::PeerEofKind>,
   ) -> &'static str {
     match direction {
-      crate::tunnel::Direction::ClientToUpstream => "client read side (TCP EOF)",
+      crate::tunnel::Direction::ClientToUpstream => "client finished sending (TCP half-close)",
       crate::tunnel::Direction::UpstreamToClient => match peer_eof_kind {
-        Some(crate::async_close::PeerEofKind::SshChannelEof) => "upstream read side (SSH CHANNEL_EOF)",
-        Some(crate::async_close::PeerEofKind::SshChannelClose) => "upstream read side (SSH CHANNEL_CLOSE)",
-        None => "upstream read side (protocol reason unavailable)",
+        Some(crate::async_close::PeerEofKind::SshChannelEof) => "upstream finished sending (SSH channel EOF)",
+        Some(crate::async_close::PeerEofKind::SshChannelClose) => "upstream finished sending (SSH channel close)",
+        None => "upstream finished sending (SSH close reason unavailable)",
       },
     }
   }
@@ -321,13 +339,9 @@ impl ConnectReporter {
     completion: TunnelCompletion,
     after: Duration,
   ) {
-    let line = self
-      .empty_closes
-      .lock()
-      .unwrap()
-      .on_failure(dst, Instant::now(), self.interval);
+    let line = self.empty_closes.failure(dst, Instant::now(), self.interval);
     let base = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {} bytes; upstream read EOF: {})",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {} bytes; upstream closed its send side: {})",
       human_duration(after),
       completion.stats.client_to_upstream,
       Self::peer_eof_label(completion.peer_eof_kind)
@@ -386,14 +400,10 @@ impl ConnectReporter {
         self.closed_without_reply(proto, conn_nr, trace_id, dst, completion, after);
         return;
       }
-      let line = self
-        .tunnel_errors
-        .lock()
-        .unwrap()
-        .on_failure(dst, Instant::now(), self.interval);
+      let line = self.tunnel_errors.failure(dst, Instant::now(), self.interval);
       let eof_source = Self::peer_eof_label(peer_eof_kind);
       let msg = format!(
-        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream->client read side reached EOF first ({eof_source}) after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
+        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream finished sending before the client ({eof_source}) after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
         human_duration(after),
         stats.client_to_upstream,
         stats.upstream_to_client
@@ -414,7 +424,7 @@ impl ConnectReporter {
           "over",
           "more not shown",
         );
-        if stats.upstream_to_client < 4096 && after < Duration::from_secs(5) {
+        if is_suspicious_short_upstream_response(stats, after) {
           log::warn!(target: TARGET, "{msg}");
         } else {
           log::trace!(target: TARGET, "{msg}");
@@ -429,14 +439,14 @@ impl ConnectReporter {
       if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
         log::trace!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream->client read side reached EOF first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream finished sending first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes",
           Self::peer_eof_label(peer_eof_kind),
           human_duration(after), stats.client_to_upstream, stats.upstream_to_client
         );
       } else {
-        log::debug!(
+        log::trace!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel finished after {}; client->upstream {} bytes, upstream->client {} bytes; first EOF observed from {}",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed after {}; client->upstream {} bytes, upstream->client {} bytes; {}",
           human_duration(after),
           stats.client_to_upstream,
           stats.upstream_to_client,
@@ -459,11 +469,7 @@ impl ConnectReporter {
     failure: &TunnelIoFailure,
   ) {
     let error = &failure.error;
-    let line = self
-      .tunnel_errors
-      .lock()
-      .unwrap()
-      .on_failure(dst, Instant::now(), self.interval);
+    let line = self.tunnel_errors.failure(dst, Instant::now(), self.interval);
     let ssh_lost = crate::connector::is_ssh_session_invalidated(&error.source);
     let cause = if ssh_lost {
       "the SSH session was invalidated while this tunnel was active"
@@ -480,7 +486,7 @@ impl ConnectReporter {
       Self::first_eof_label(direction, failure.peer_eof_kind)
     });
     let mut msg = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first EOF observed from: {first_eof}; copy stage: {} {}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first side to finish sending: {first_eof}; copy stage: {} {}; I/O: {error}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,
@@ -521,12 +527,12 @@ impl ConnectReporter {
   /// A tunnelled connection to `dst` did receive data back: it is not (or no longer)
   /// dropping connections silently.
   fn got_any_reply(&self, dst: &InetAddr) {
-    self.empty_closes.lock().unwrap().per_destination.remove(dst);
+    self.empty_closes.clear(dst);
   }
 
   pub fn got_reply(&self, dst: &InetAddr) {
     self.got_any_reply(dst);
-    self.tunnel_errors.lock().unwrap().per_destination.remove(dst);
+    self.tunnel_errors.clear(dst);
   }
 }
 
