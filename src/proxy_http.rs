@@ -393,5 +393,5 @@ fn destination_authority(req: &Request<body::Incoming>) -> Option<Authority> {
 }
 
 #[cfg(test)]
-#[path = "proxy_http/tests.rs"]
+#[path = "tests/proxy_http.rs"]
 mod tests;

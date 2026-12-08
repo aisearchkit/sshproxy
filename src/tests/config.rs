@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod config_duration_tests {
   use super::*;
 
@@ -36,7 +35,6 @@ mod config_duration_tests {
   }
 }
 
-#[cfg(test)]
 mod config_bytes_tests {
   use super::*;
 
@@ -47,7 +45,6 @@ mod config_bytes_tests {
   }
 }
 
-#[cfg(test)]
 mod ssh_tuning_tests {
   use super::*;
 
@@ -233,7 +230,6 @@ mod ssh_tuning_tests {
   }
 }
 
-#[cfg(test)]
 mod proxy_timeout_tests {
   use super::*;
 
@@ -350,7 +346,6 @@ mod proxy_timeout_tests {
   }
 }
 
-#[cfg(test)]
 mod expand_path_tests {
   use super::*;
 

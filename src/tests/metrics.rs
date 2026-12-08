@@ -19,7 +19,6 @@ fn poisoned_destination_callback_runs_without_holding_registration_lock() {
   assert_eq!(metrics.snapshot().ssh_poisoned, 7);
 }
 
-#[cfg(test)]
 mod endpoint_tests {
   use super::*;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -54,8 +54,8 @@ impl Connector for TestConnector {
   }
 }
 
-pub(super) async fn start_proxy(
-  connector: Arc<TestConnector>,
+pub(super) async fn start_proxy<C: Connector + Sync + Send + 'static>(
+  connector: Arc<C>,
 ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
   let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();

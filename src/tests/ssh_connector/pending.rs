@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod poison_cooldown_tests {
   use super::*;
 
@@ -54,7 +53,6 @@ mod poison_cooldown_tests {
   }
 }
 
-#[cfg(test)]
 mod pending_open_tests {
   use super::*;
   use crate::inet_addr::HostAddr;
@@ -261,7 +259,6 @@ mod pending_open_tests {
   }
 }
 
-#[cfg(test)]
 mod poison_probe_guard_tests {
   use super::*;
   use crate::inet_addr::HostAddr;

@@ -1,33 +1,26 @@
-# sshproxy 0.0.15 — listener lifecycle and diagnostics refactoring
+# sshproxy 0.0.16 — SSH channel lifecycle correctness and end-to-end fault injection
 
-sshproxy 0.0.15 consolidates shared proxy lifecycle code, reduces metrics scrape overhead, clarifies normal tunnel completion logs, and makes connection failure tracking easier to maintain without changing proxy protocol behavior.
+sshproxy 0.0.16 fixes a lost-wakeup condition in pending SSH Channel I/O after Session invalidation, adds realistic TCP/russh/HTTP CONNECT fault-injection coverage, and consolidates standalone tests under a dedicated test tree.
 
-## Logging improvements
+## SSH channel lifecycle correctness
 
-- Describe normal tunnel half-closes as the client or upstream finishing its send direction instead of foregrounding the low-level EOF event.
-- Move successful tunnel-completion summaries from DEBUG to TRACE, keeping `RUST_LOG=debug` focused on actionable diagnostics.
-- Preserve no-reply, suspicious short-response, reset, and tunnel I/O failure diagnostics.
+- Keep independent persistent Session-invalidation waiters for reads and writes. Pending I/O is now reliably woken when the owning SSH Session becomes invalid, instead of relying on a temporary notification future that could be dropped while pending.
+- Preserve the existing channel half-close behavior, EOF versus CLOSE diagnostics, and read/write error classification.
 
-## Runtime and metrics
+## End-to-end fault-injection coverage
 
-- Reuse the process metrics collector between scrapes and refresh only the current process RSS.
-- Invoke the poisoned-destination count callback outside the metrics registration lock.
-- Share the process drain sequence between signal-driven shutdown and unexpected listener exit, retaining the 30-second hard deadline.
+- Add real TCP FIN/RST tests covering bidirectional byte counts and half-close semantics.
+- Exercise a real local russh client/server and verify Channel EOF, Channel Close, and Session invalidation while a channel read is pending.
+- Exercise the complete HTTP CONNECT → russh Channel → mock TCP target path with immediate FIN after ClientHello, delayed FIN, RST, and TLS-record response scenarios.
 
-## Proxy listener lifecycle
+## Test organization
 
-- Share TCP accept, aggregate connection admission, task supervision, accept-error backoff, and graceful drain between HTTP and SOCKS5.
-- Keep protocol-specific handling, HTTP CONNECT upgrade ownership, and SOCKS5 negotiation separate.
-- Add tests for connection admission and shutdown draining.
-
-## Connection reporting
-
-- Encapsulate per-destination failure tracking while keeping open failures, no-reply closes, and established-tunnel I/O errors isolated.
-- Make the short upstream response warning heuristic explicit and cover its boundaries.
+- Move standalone subsystem tests into `src/tests/`, with dedicated HTTP and SSH Connector test subdirectories. Production modules retain only small inline tests that need private implementation access.
 
 ## Validation and operational qualification
 
-- The release keeps the existing SSH Session/channel lifecycle and protocol behavior unchanged.
-- See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the acceptance matrix. This release is not a production-readiness sign-off; production endpoint/credential validation, a representative multi-hour soak, production alert delivery, and a disposable-VM upgrade/rollback rehearsal remain separate acceptance requirements.
+- 170/170 application tests pass in debug and release profiles. Clippy with warnings denied, formatting, and diff checks pass.
+- Fault-injection scenarios were repeatedly exercised against real local TCP and russh transports.
+- This release is not a production-readiness sign-off. See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for outstanding environment-specific validation, soak, monitoring, and deployment rehearsal requirements.
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.14...v0.0.15
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.15...v0.0.16

@@ -392,4 +392,5 @@ pub(super) fn describe_open_failure(failure: &russh::ChannelOpenFailure) -> Stri
 }
 
 #[cfg(test)]
+#[path = "../tests/ssh_connector/channel.rs"]
 mod tests;

@@ -263,5 +263,5 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
 }
 
 #[cfg(test)]
-#[path = "proxy_socks5/tests.rs"]
+#[path = "tests/proxy_socks5.rs"]
 mod tests;

@@ -76,7 +76,7 @@ impl Handler for ClientHandler {
 /// happened to have a request in flight at the time -- poisoning it too would just
 /// be punishing an innocent destination for bad timing.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum SessionState {
+pub(crate) enum SessionState {
   #[default]
   Alive,
   Dead,
@@ -492,5 +492,41 @@ mod tests {
     assert!(remote.ip().is_loopback());
     assert_eq!(remote.port(), port);
     drop(stream);
+  }
+
+  mod tunnel_stream_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    /// A transport whose `shutdown` always fails, like a channel of an SSH session that
+    /// is already gone.
+    struct BrokenOnShutdown;
+
+    impl AsyncWrite for BrokenOnShutdown {
+      fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+      }
+    }
+
+    impl AsyncRead for BrokenOnShutdown {
+      fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    #[tokio::test]
+    async fn closing_a_dead_tunnel_is_not_an_error() {
+      // Without the wrapper russh would skip `Handler::disconnected` on this error.
+      assert!(BrokenOnShutdown.shutdown().await.is_err());
+      assert!(TunnelStream(BrokenOnShutdown).shutdown().await.is_ok());
+    }
   }
 }

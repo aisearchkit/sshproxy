@@ -43,17 +43,16 @@ mod pending;
 mod session;
 use admission::TunnelAdmission;
 pub use channel::ChannelConn;
-#[cfg(test)]
-use channel::{ChannelOpenMetricGuard, classify_channel_open_error, describe_open_failure};
 use channel::{OpenContext, OpenError, open_channel};
 #[cfg(test)]
 use pending::{MAX_PENDING_OPEN_REQUESTS, POISON_COOLDOWN_MAX, POISON_COOLDOWN_MIN};
 use pending::{POISON_PROBE_INTERVAL, POISON_QUIET_RESET};
 use pending::{PendingOpens, PoisonProbeGuard, PoisonRecord, next_poison_cooldown};
 use session::MAX_POISONED_DESTINATIONS;
-use session::{HandleGeneration, SessionState, connector_loop};
+pub(crate) use session::SessionState;
 #[cfg(test)]
-use session::{TunnelStream, matches_pinned_host_key};
+use session::matches_pinned_host_key;
+use session::{HandleGeneration, connector_loop};
 
 #[derive(Clone)]
 pub struct Config {
@@ -598,5 +597,5 @@ impl Connector {
 }
 
 #[cfg(test)]
-#[path = "ssh_connector/tests.rs"]
+#[path = "tests/ssh_connector.rs"]
 mod tests;

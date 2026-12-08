@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.16] — SSH channel invalidation and end-to-end fault injection (2026-12-08)
+
+### SSH channel lifecycle correctness
+
+- Keep persistent, independent Session-invalidation waiters for ChannelConn reads and writes. This prevents a temporary `watch::Receiver::changed()` future from being dropped while pending and losing the wakeup needed to interrupt blocked channel I/O after Session invalidation.
+- Preserve independent read/write wakers and existing half-close, EOF/Close attribution, and error classification semantics.
+
+### End-to-end fault-injection coverage
+
+- Add real TCP FIN/RST tests, including half-close behavior, byte preservation, and reset classification.
+- Add a real local russh client/server test harness for SSH Channel EOF, Channel Close, and pending-read interruption on Session invalidation.
+- Exercise HTTP CONNECT through a real russh Channel to a controllable TCP target, covering immediate FIN after ClientHello, delayed FIN, target RST, and TLS-record response passthrough.
+
+### Test organization
+
+- Consolidate standalone tests under `src/tests/`, grouped by subsystem, instead of creating test-only directories alongside production modules.
+- Keep small tests that require direct access to module-private implementation details inline.
+
+### Validation
+
+- 170/170 application tests pass in debug and release profiles.
+- Clippy with warnings denied, formatting, and diff checks pass.
+- End-to-end FIN/RST/TLS-record scenarios passed repeated fault-injection runs.
+
 ## [0.0.15] — lifecycle and diagnostics refactoring (2026-12-06)
 
 ### Logging improvements

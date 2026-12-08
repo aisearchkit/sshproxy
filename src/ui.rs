@@ -458,5 +458,5 @@ pub async fn wait_for_shutdown() -> u8 {
 }
 
 #[cfg(test)]
-#[path = "ui/tests.rs"]
+#[path = "tests/ui.rs"]
 mod tests;

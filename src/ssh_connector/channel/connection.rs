@@ -42,6 +42,11 @@ impl Future for ChannelCloser {
 
 pub struct ChannelConn {
   invalidated_rx: watch::Receiver<SessionState>,
+  /// Persistent, independent waiters are required for read and write: polling
+  /// `Receiver::changed()` through a temporary future loses its notification, and
+  /// sharing one waiter would let concurrent read/write polls replace its waker.
+  invalidated_read: Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>,
+  invalidated_write: Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>,
   reader: ChannelReader,
   closer: Option<ChannelCloser>,
   writer: Pin<Box<dyn AsyncWrite + Send>>,
@@ -51,17 +56,23 @@ pub struct ChannelConn {
 }
 
 impl ChannelConn {
-  pub(in crate::ssh_connector) fn new(
+  pub(crate) fn new(
     invalidated_rx: watch::Receiver<SessionState>,
     channel: russh::Channel<russh::client::Msg>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
   ) -> ChannelConn {
     let (read_half, write_half) = channel.split();
     let writer = Box::pin(write_half.make_writer());
+    let mut invalidated_read = invalidated_rx.clone();
+    let invalidated_read = Box::pin(async move { invalidated_read.changed().await });
+    let mut invalidated_write = invalidated_rx.clone();
+    let invalidated_write = Box::pin(async move { invalidated_write.changed().await });
     let peer_eof = Arc::new(AtomicU8::new(0));
     let reader_eof = Arc::clone(&peer_eof);
     ChannelConn {
       invalidated_rx,
+      invalidated_read,
+      invalidated_write,
       reader: ChannelReaderBuilder {
         channel: read_half,
         reader_builder: |channel: &mut ChannelReadHalf| Box::pin(channel.make_reader_with_eof_signal(reader_eof)),
@@ -104,9 +115,11 @@ impl ChannelConn {
   /// Registers `cx`'s waker to be woken when the session is invalidated. Only needed
   /// when the operation about to be returned is `Pending` (otherwise the caller is
   /// polled again anyway), which keeps this off the hot path of a busy transfer.
-  fn watch_invalidated(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-    let mut changed = std::pin::pin!(self.invalidated_rx.changed());
-    match changed.as_mut().poll(cx) {
+  fn watch_invalidated(
+    waiter: &mut Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>,
+    cx: &mut Context<'_>,
+  ) -> io::Result<()> {
+    match waiter.as_mut().poll(cx) {
       Poll::Ready(_) => Err(io::Error::new(
         io::ErrorKind::ConnectionReset,
         connector::SshSessionInvalidated,
@@ -163,9 +176,9 @@ impl AsyncRead for ChannelConn {
     conn.check_invalidated()?;
     let before = buf.filled().len();
     match conn.reader.with_reader_mut(|reader| reader.as_mut().poll_read(cx, buf)) {
-      Poll::Pending => conn
-        .watch_invalidated(cx)
-        .map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
+      Poll::Pending => {
+        Self::watch_invalidated(&mut conn.invalidated_read, cx).map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending)
+      }
       ready => {
         if let (Poll::Ready(Ok(())), Some(metrics)) = (&ready, &conn.metrics) {
           metrics.record_rx(buf.filled().len() - before);
@@ -181,8 +194,7 @@ impl AsyncWrite for ChannelConn {
     let conn = self.deref_mut();
     conn.check_invalidated()?;
     match conn.writer.as_mut().poll_write(cx, buf) {
-      Poll::Pending => conn
-        .watch_invalidated(cx)
+      Poll::Pending => Self::watch_invalidated(&mut conn.invalidated_write, cx)
         .map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
       ready => {
         if let (Poll::Ready(Ok(n)), Some(metrics)) = (&ready, &conn.metrics) {
@@ -197,8 +209,7 @@ impl AsyncWrite for ChannelConn {
     let conn = self.deref_mut();
     conn.check_invalidated()?;
     match conn.writer.as_mut().poll_flush(cx) {
-      Poll::Pending => conn
-        .watch_invalidated(cx)
+      Poll::Pending => Self::watch_invalidated(&mut conn.invalidated_write, cx)
         .map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
       ready => ready,
     }
@@ -208,10 +219,191 @@ impl AsyncWrite for ChannelConn {
     let conn = self.deref_mut();
     conn.check_invalidated()?;
     match conn.writer.as_mut().poll_shutdown(cx) {
-      Poll::Pending => conn
-        .watch_invalidated(cx)
+      Poll::Pending => Self::watch_invalidated(&mut conn.invalidated_write, cx)
         .map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
       ready => ready,
     }
+  }
+}
+
+#[cfg(test)]
+mod integration_tests {
+  use super::*;
+  use crate::async_close::PeerEofKind;
+  use crate::ssh_connector::session::SessionState;
+  use russh::keys::PrivateKeyWithHashAlg;
+  use russh::keys::ssh_key::PrivateKey;
+  use russh::{Channel, server};
+  use std::sync::Arc;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::{mpsc, watch};
+
+  struct TestClientHandler;
+
+  impl russh::client::Handler for TestClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+      &mut self,
+      _server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+      Ok(true)
+    }
+  }
+
+  struct TestServerHandler {
+    channels: mpsc::UnboundedSender<Channel<server::Msg>>,
+  }
+
+  impl server::Handler for TestServerHandler {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+      &mut self,
+      _user: &str,
+      _key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+      Ok(server::Auth::Accept)
+    }
+
+    async fn channel_open_direct_tcpip(
+      &mut self,
+      channel: Channel<server::Msg>,
+      _host_to_connect: &str,
+      _port_to_connect: u32,
+      _originator_address: &str,
+      _originator_port: u32,
+      reply: server::ChannelOpenHandle,
+      _session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+      reply.accept().await;
+      self.channels.send(channel).map_err(|_| russh::Error::SendError)?;
+      Ok(())
+    }
+  }
+
+  async fn mock_ssh_channel() -> (
+    ChannelConn,
+    Channel<server::Msg>,
+    watch::Sender<SessionState>,
+    tokio::task::JoinHandle<()>,
+  ) {
+    let server_key = PrivateKey::random(&mut rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+    let client_key = PrivateKey::random(&mut rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+    let mut server_config = server::Config {
+      inactivity_timeout: None,
+      auth_rejection_time: Duration::ZERO,
+      ..server::Config::default()
+    };
+    server_config.keys.push(server_key);
+    let server_config = Arc::new(server_config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (channels_tx, mut channels_rx) = mpsc::unbounded_channel();
+    let server_task = tokio::spawn(async move {
+      let (socket, _) = listener.accept().await.unwrap();
+      server::run_stream(server_config, socket, TestServerHandler { channels: channels_tx })
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    });
+
+    let client_config = russh::client::Config {
+      inactivity_timeout: None,
+      ..russh::client::Config::default()
+    };
+    let mut handle = russh::client::connect(Arc::new(client_config), address, TestClientHandler)
+      .await
+      .unwrap();
+    let authenticated = handle
+      .authenticate_publickey("test-user", PrivateKeyWithHashAlg::new(Arc::new(client_key), None))
+      .await
+      .unwrap();
+    assert!(authenticated.success());
+
+    let channel = handle
+      .channel_open_direct_tcpip("mock.destination", 443, "127.0.0.1", 12345)
+      .await
+      .unwrap();
+    let server_channel = tokio::time::timeout(Duration::from_secs(5), channels_rx.recv())
+      .await
+      .unwrap()
+      .unwrap();
+    let (invalidated_tx, invalidated_rx) = watch::channel(SessionState::Alive);
+    let connection = ChannelConn::new(invalidated_rx, channel, None);
+    (connection, server_channel, invalidated_tx, server_task)
+  }
+
+  #[tokio::test]
+  async fn real_russh_channel_eof_preserves_reverse_upload_direction() {
+    let (mut connection, server_channel, _invalidated_tx, server_task) = mock_ssh_channel().await;
+    let mut remote = server_channel.into_stream();
+
+    remote.write_all(b"mock-upstream-response").await.unwrap();
+    remote.shutdown().await.unwrap();
+
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), connection.read_to_end(&mut response))
+      .await
+      .expect("SSH Channel EOF must reach ChannelConn")
+      .unwrap();
+    assert_eq!(response, b"mock-upstream-response");
+    assert_eq!(connection.peer_eof_kind(), Some(PeerEofKind::SshChannelEof));
+
+    // A peer EOF is only a half-close. The client must still be able to send
+    // request bytes on the same SSH channel after observing that EOF.
+    let payload: Vec<u8> = (0..256 * 1024).map(|n| ((n * 19 + 7) % 251) as u8).collect();
+    connection.write_all(&payload).await.unwrap();
+    connection.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), remote.read_to_end(&mut received))
+      .await
+      .expect("remote side must continue receiving after sending SSH EOF")
+      .unwrap();
+    assert_eq!(received, payload);
+
+    drop(connection);
+    server_task.abort();
+  }
+
+  #[tokio::test]
+  async fn session_invalidation_interrupts_a_pending_channel_read() {
+    let (mut connection, _server_channel, invalidated_tx, server_task) = mock_ssh_channel().await;
+    let read_task = tokio::spawn(async move {
+      let mut byte = [0_u8; 1];
+      connection.read(&mut byte).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    invalidated_tx.send(SessionState::Dead).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), read_task)
+      .await
+      .expect("session invalidation must wake a pending ChannelConn read")
+      .unwrap()
+      .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+    server_task.abort();
+  }
+
+  #[tokio::test]
+  async fn real_russh_channel_close_is_distinguished_from_channel_eof() {
+    let (mut connection, server_channel, _invalidated_tx, server_task) = mock_ssh_channel().await;
+    server_channel.data(&b"final-data"[..]).await.unwrap();
+    server_channel.close().await.unwrap();
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), connection.read_to_end(&mut received))
+      .await
+      .expect("SSH Channel Close must terminate the channel reader")
+      .unwrap();
+    assert_eq!(received, b"final-data");
+    assert_eq!(connection.peer_eof_kind(), Some(PeerEofKind::SshChannelClose));
+
+    drop(connection);
+    server_task.abort();
   }
 }

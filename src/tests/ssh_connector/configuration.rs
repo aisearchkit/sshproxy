@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod build_preferred_tests {
   use super::*;
 
@@ -57,7 +56,6 @@ mod build_preferred_tests {
   }
 }
 
-#[cfg(test)]
 mod host_key_pin_tests {
   use super::*;
 

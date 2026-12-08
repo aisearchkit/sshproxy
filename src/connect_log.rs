@@ -537,5 +537,5 @@ impl ConnectReporter {
 }
 
 #[cfg(test)]
-#[path = "connect_log/tests.rs"]
+#[path = "tests/connect_log.rs"]
 mod tests;

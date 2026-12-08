@@ -219,4 +219,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "tests/tunnel.rs"]
 mod tests;

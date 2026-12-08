@@ -526,5 +526,5 @@ pub fn process_resident_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "metrics/tests.rs"]
+#[path = "tests/metrics.rs"]
 mod tests;

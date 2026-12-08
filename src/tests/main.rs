@@ -2,7 +2,6 @@ use super::*;
 use clap::Parser;
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
 mod logging_tests {
   use super::*;
   use std::fs;
@@ -58,7 +57,6 @@ mod logging_tests {
   }
 }
 
-#[cfg(test)]
 mod production_safety_tests {
   use super::*;
   use std::net::SocketAddr;

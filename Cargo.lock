@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "sshproxy"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "addr",
  "arc-swap",
@@ -2314,9 +2314,11 @@ dependencies = [
  "hyper-util",
  "log",
  "ouroboros",
+ "rand",
  "russh",
  "serde",
  "serde-saphyr",
+ "socket2 0.6.5",
  "sysinfo",
  "terminal_size",
  "time",

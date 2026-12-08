@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod header_tests {
   use super::*;
 
@@ -46,15 +45,17 @@ mod header_tests {
   }
 }
 
-#[path = "tests/connect.rs"]
+#[path = "proxy_http/connect.rs"]
 mod connect;
-#[path = "tests/forward_streaming.rs"]
+#[path = "proxy_http/e2e.rs"]
+mod e2e;
+#[path = "proxy_http/forward_streaming.rs"]
 mod forward_streaming;
-#[path = "tests/lifecycle.rs"]
+#[path = "proxy_http/lifecycle.rs"]
 mod lifecycle;
-#[path = "tests/request_send.rs"]
+#[path = "proxy_http/request_send.rs"]
 mod request_send;
-#[path = "tests/response_lifecycle.rs"]
+#[path = "proxy_http/response_lifecycle.rs"]
 mod response_lifecycle;
-#[path = "tests/support.rs"]
+#[path = "proxy_http/support.rs"]
 mod support;

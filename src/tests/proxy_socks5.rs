@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod socks5_tests {
   use super::*;
   use std::sync::Mutex;

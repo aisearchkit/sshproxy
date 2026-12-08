@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod timeout_deadline_tests {
   use super::*;
 
@@ -29,7 +28,6 @@ mod timeout_deadline_tests {
   }
 }
 
-#[cfg(test)]
 mod generation_wait_tests {
   use super::*;
 
