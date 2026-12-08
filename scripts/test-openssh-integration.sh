@@ -601,7 +601,7 @@ for index, line in enumerate(open(path, errors="replace"), 1):
     match = re.search(r"russh_channel_open_dispatch diagnostic_id=(trace-\d+-open-\d+) channel_id=\d+ destination=127\.0\.0\.1:" + re.escape(echo_port) + r" session_queue_wait_us=(\d+)", line)
     if match:
         dispatch[match.group(1)] = float(match.group(2)) / 1000
-    match = re.search(r"trace=(\d+) SSH channel-open #(\d+) confirmed for 127\.0\.0\.1:" + re.escape(echo_port) + r" on session #\d+ in " + number + r"(ms|s)", line)
+    match = re.search(r"trace=(\d+) \S+ SSH channel-open #(\d+) confirmed for 127\.0\.0\.1:" + re.escape(echo_port) + r" on session #\d+ in " + number + r"(ms|s)", line)
     if match:
         value = float(match.group(3)) * (1 if match.group(4) == "ms" else 1000)
         round_trip[f"trace-{match.group(1)}-open-{match.group(2)}"] = value
