@@ -1,26 +1,26 @@
-# sshproxy 0.0.16 — SSH channel lifecycle correctness and end-to-end fault injection
+# sshproxy 0.0.17 — SSH private-network health monitoring and directional tunnel diagnostics
 
-sshproxy 0.0.16 fixes a lost-wakeup condition in pending SSH Channel I/O after Session invalidation, adds realistic TCP/russh/HTTP CONNECT fault-injection coverage, and consolidates standalone tests under a dedicated test tree.
+sshproxy 0.0.17 adds optional SSH-side private-network reachability monitoring and makes tunnel I/O failures more precise about where an error was observed. It preserves existing proxy forwarding, half-close, reconnect and shutdown behavior.
 
-## SSH channel lifecycle correctness
+## SSH and private-network health monitoring
 
-- Keep independent persistent Session-invalidation waiters for reads and writes. Pending I/O is now reliably woken when the owning SSH Session becomes invalid, instead of relying on a temporary notification future that could be dropped while pending.
-- Preserve the existing channel half-close behavior, EOF versus CLOSE diagnostics, and read/write error classification.
+- Add an optional TCP probe through the SSH server to a stable private-network endpoint, independent of SSH keepalives.
+- Report SSH-down, unknown/transient, private-path reachable/unavailable, SSH-server rejection and local probe-error states. Configure probe interval, timeout and consecutive-failure threshold.
+- Export probe status and success/failure counters through Prometheus. Health probes use the normal channel-open lifecycle and pending-open protections without polluting business channel-open metrics or triggering SSH reconnects.
+- Annotate business destination `ConnectFailed` errors with independent probe context while documenting the limits of the generic RFC 4254 failure reason.
 
-## End-to-end fault-injection coverage
+## Directional tunnel diagnostics
 
-- Add real TCP FIN/RST tests covering bidirectional byte counts and half-close semantics.
-- Exercise a real local russh client/server and verify Channel EOF, Channel Close, and Session invalidation while a channel read is pending.
-- Exercise the complete HTTP CONNECT → russh Channel → mock TCP target path with immediate FIN after ClientHello, delayed FIN, RST, and TLS-record response scenarios.
+- Attribute `ConnectionReset` to the observed client-side or SSH-channel read/write operation rather than generically blaming the destination or an intermediate network device.
+- When one direction has already sent EOF, explicitly report that the later I/O failure occurred after that half-close.
+- Preserve the existing bidirectional copy, byte accounting, TCP half-close and reset-handling behavior.
 
-## Test organization
+## Validation
 
-- Move standalone subsystem tests into `src/tests/`, with dedicated HTTP and SSH Connector test subdirectories. Production modules retain only small inline tests that need private implementation access.
+- 182/182 application tests pass.
+- Clippy with warnings denied, formatting and diff checks pass.
+- Real russh/TCP health-probe integration tests cover private-target reachability, path failure while the SSH Session remains up, and SSH forwarding-policy rejection.
+- Regression tests cover all four reset direction/operation combinations and the upstream-EOF-then-client-reset diagnostic.
+- This release is not a production-readiness sign-off. See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for outstanding environment-specific validation, soak, monitoring and deployment rehearsal requirements.
 
-## Validation and operational qualification
-
-- 170/170 application tests pass in debug and release profiles. Clippy with warnings denied, formatting, and diff checks pass.
-- Fault-injection scenarios were repeatedly exercised against real local TCP and russh transports.
-- This release is not a production-readiness sign-off. See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for outstanding environment-specific validation, soak, monitoring, and deployment rehearsal requirements.
-
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.15...v0.0.16
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.16...v0.0.17

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.17] — SSH private-network health monitoring and directional tunnel diagnostics (2026-12-08)
+
+- Add an optional SSH-side TCP probe to a stable private-network service, independent of SSH keepalive. Track SSH down, private-path reachable/unavailable, unknown, SSH-server rejection and local probe-error states with configurable interval, timeout and consecutive-failure threshold.
+- Export probe state and success/failure counters through Prometheus metrics. Health probes share the normal channel-open lifecycle but do not pollute business channel-open latency/outcome metrics; a probe failure never triggers SSH reconnection.
+- Annotate destination `ConnectFailed` errors with independent probe context, while preserving the RFC 4254 limitation that the server's generic failure code cannot prove whether the target refused the connection or destination-side routing/DNS failed.
+- Keep probe channel opens under the existing pending-open accounting, timeout, cancellation and late-channel cleanup path. A pending business request to the same probe endpoint is treated as inconclusive rather than a failed health probe.
+- Attribute tunnel I/O reset diagnostics to the observed client/SSH-channel read or write operation, and explain when an error follows an already-observed half-close. Preserve the existing bidirectional copy and TCP half-close behavior.
+
 ## [0.0.16] — SSH channel invalidation and end-to-end fault injection (2026-12-08)
 
 ### SSH channel lifecycle correctness

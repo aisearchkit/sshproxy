@@ -12,7 +12,11 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::Error as DeError};
 
-use crate::{connector::ConnectTimeouts, deserializers::FromStrVisitor, inet_addr::InetAddrOptPort};
+use crate::{
+  connector::ConnectTimeouts,
+  deserializers::FromStrVisitor,
+  inet_addr::{InetAddr, InetAddrOptPort},
+};
 
 struct ConfigDuration {
   value: Duration,
@@ -333,8 +337,68 @@ pub const DEFAULT_SSH_KEEPALIVE_THRESHOLD: u16 = 3;
 pub const DEFAULT_SSH_LOG_REPEAT_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SSH_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 pub const DEFAULT_SSH_MAX_PACKET_SIZE: u32 = 32 * 1024;
+pub const DEFAULT_SSH_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_SSH_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshHealthConfigRaw {
+  /// Stable TCP service reachable only through the VPN / private network behind the SSH server.
+  probe: String,
+  #[serde(default, deserialize_with = "deserialize_duration_opt")]
+  interval: Option<Duration>,
+  #[serde(default, deserialize_with = "deserialize_duration_opt")]
+  timeout: Option<Duration>,
+  #[serde(default)]
+  failure_threshold: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "SshHealthConfigRaw")]
+pub struct SshHealthConfig {
+  pub probe: InetAddr,
+  pub interval: Duration,
+  pub timeout: Duration,
+  pub failure_threshold: u16,
+}
+
+impl TryFrom<SshHealthConfigRaw> for SshHealthConfig {
+  type Error = String;
+  fn try_from(raw: SshHealthConfigRaw) -> Result<Self, Self::Error> {
+    let interval = raw.interval.unwrap_or(DEFAULT_SSH_HEALTH_INTERVAL);
+    let timeout = raw.timeout.unwrap_or(DEFAULT_SSH_HEALTH_TIMEOUT);
+    let failure_threshold = raw.failure_threshold.unwrap_or(3);
+    if interval < Duration::from_secs(2) || interval > Duration::from_mins(10) {
+      return Err("SSH health interval must be between 2s and 10m".into());
+    }
+    if timeout.is_zero() || timeout > interval {
+      return Err("SSH health timeout must be greater than zero and no greater than interval".into());
+    }
+    if !(1..=10).contains(&failure_threshold) {
+      return Err("SSH health failure_threshold must be between 1 and 10".into());
+    }
+    let probe = InetAddr::from_str(&raw.probe).map_err(|e| format!("invalid SSH health probe address: {e}"))?;
+    if probe.port == 0 {
+      return Err("SSH health probe port must be greater than zero".into());
+    }
+    Ok(Self {
+      probe,
+      interval,
+      timeout,
+      failure_threshold,
+    })
+  }
+}
+
+#[derive(Clone)]
+pub struct ResolvedSshHealthConfig {
+  pub probe: InetAddr,
+  pub interval: Duration,
+  pub timeout: Duration,
+  pub failure_threshold: u16,
+}
+
+#[derive(Clone)]
 pub struct ResolvedSshTuning {
   pub backoff_min_delay: Duration,
   pub backoff_max_delay: Duration,
@@ -344,6 +408,7 @@ pub struct ResolvedSshTuning {
   pub log_repeat_interval: Duration,
   pub window_size: u32,
   pub max_packet_size: u32,
+  pub health: Option<ResolvedSshHealthConfig>,
 }
 
 impl SshConfig {
@@ -359,6 +424,12 @@ impl SshConfig {
       log_repeat_interval: self.log_repeat_interval.unwrap_or(DEFAULT_SSH_LOG_REPEAT_INTERVAL),
       window_size: self.window_size.unwrap_or(DEFAULT_SSH_WINDOW_SIZE),
       max_packet_size: self.max_packet_size.unwrap_or(DEFAULT_SSH_MAX_PACKET_SIZE),
+      health: self.health.as_ref().map(|health| ResolvedSshHealthConfig {
+        probe: health.probe.clone(),
+        interval: health.interval,
+        timeout: health.timeout,
+        failure_threshold: health.failure_threshold,
+      }),
     }
   }
 }
@@ -424,6 +495,9 @@ pub struct SshConfig {
   pub jump: Option<SshJumpConfig>,
   pub backoff: Option<SshBackoffConfig>,
   pub keepalive: Option<SshKeepaliveConfig>,
+  /// Optional active probe through the SSH server to a stable private-network TCP service.
+  #[serde(default)]
+  pub health: Option<SshHealthConfig>,
   /// Base interval for repeated log lines about the same problem, so a long outage is
   /// a handful of lines rather than a flood. Applies to SSH reconnect failures and
   /// quick disconnects, and to proxied connections failing to reach a destination

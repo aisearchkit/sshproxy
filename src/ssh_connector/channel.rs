@@ -72,7 +72,10 @@ fn close_channel_on_drop(channel: russh::Channel<russh::client::Msg>) {
 /// How a single `direct-tcpip` channel-open attempt failed.
 pub(super) enum OpenError {
   /// The SSH server answered and refused (human-readable reason).
-  Rejected(String),
+  Rejected {
+    failure: russh::ChannelOpenFailure,
+    reason: String,
+  },
   /// Local queue admission or the SSH server's response did not complete before the
   /// deadline. The session may be perfectly healthy.
   Timeout,
@@ -143,7 +146,27 @@ impl Drop for ChannelOpenMetricGuard {
   }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChannelOpenKind {
+  Proxy,
+  HealthProbe,
+}
+
+impl ChannelOpenKind {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Proxy => "proxy",
+      Self::HealthProbe => "health probe",
+    }
+  }
+
+  fn records_metrics(self) -> bool {
+    matches!(self, Self::Proxy)
+  }
+}
+
 pub(super) struct OpenContext {
+  pub(super) kind: ChannelOpenKind,
   pub(super) proxy_started_at: Instant,
   pub(super) admitted_at: Instant,
   pub(super) open_id: u64,
@@ -191,10 +214,14 @@ pub(super) async fn open_channel(
   let open_task = tokio::spawn(async move {
     let slot = slot; // released after pre-enqueue cancellation or a post-enqueue result/session loss
     let attempt_started_at = Instant::now();
-    let mut metric_guard = ChannelOpenMetricGuard::new(context.metrics.clone());
+    let mut metric_guard = context
+      .kind
+      .records_metrics()
+      .then(|| ChannelOpenMetricGuard::new(context.metrics.clone()));
     log::debug!(
-      "trace={} SSH channel-open #{} attempt started for {dst} on session #{}; admitted_for={} connector_elapsed={} request_elapsed={}; same-destination in-flight={}",
+      "trace={} {} SSH channel-open #{} attempt started for {dst} on session #{}; admitted_for={} connector_elapsed={} request_elapsed={}; same-destination in-flight={}",
       context.trace_id,
+      context.kind.label(),
       context.open_id,
       generation.id,
       human_duration(attempt_started_at.duration_since(context.admitted_at)),
@@ -217,10 +244,13 @@ pub(super) async fn open_channel(
     let result = match result {
       Ok(Some(channel)) => Ok(PendingChannel::new(channel)),
       Ok(None) => {
-        metric_guard.finish(open_elapsed, ChannelOpenOutcome::Error);
+        if let Some(metric_guard) = metric_guard.as_mut() {
+          metric_guard.finish(open_elapsed, ChannelOpenOutcome::Error);
+        }
         log::debug!(
-          "trace={} SSH channel-open #{} cancelled before local russh queue admission for {dst}; no SSH request was sent",
+          "trace={} {} SSH channel-open #{} cancelled before local russh queue admission for {dst}; no SSH request was sent",
           context.trace_id,
+          context.kind.label(),
           context.open_id
         );
         return;
@@ -239,12 +269,15 @@ pub(super) async fn open_channel(
       Err(russh::Error::ChannelOpenFailure(_)) => ("rejected", ChannelOpenOutcome::Rejected),
       Err(_) => ("transport-error", ChannelOpenOutcome::Error),
     };
-    metric_guard.finish(open_elapsed, outcome);
+    if let Some(metric_guard) = metric_guard.as_mut() {
+      metric_guard.finish(open_elapsed, outcome);
+    }
     let log_slow_open = open_elapsed >= Duration::from_millis(500) || !matches!(outcome, ChannelOpenOutcome::Confirmed);
-    if log_slow_open {
+    if log_slow_open && context.kind.records_metrics() {
       log::info!(
-        "trace={} SSH channel-open #{} {result_label} for {dst} on session #{}; channel_open_elapsed={} connector_total={} request_total={}",
+        "trace={} {} SSH channel-open #{} {result_label} for {dst} on session #{}; channel_open_elapsed={} connector_total={} request_total={}",
         context.trace_id,
+        context.kind.label(),
         context.open_id,
         generation.id,
         human_duration(open_elapsed),
@@ -253,8 +286,9 @@ pub(super) async fn open_channel(
       );
     } else {
       log::debug!(
-        "trace={} SSH channel-open #{} confirmed for {dst} on session #{} in {}",
+        "trace={} {} SSH channel-open #{} {result_label} for {dst} on session #{} in {}",
         context.trace_id,
+        context.kind.label(),
         context.open_id,
         generation.id,
         human_duration(open_elapsed)
@@ -268,11 +302,14 @@ pub(super) async fn open_channel(
         .mark_answered(slot.generation_id, slot.attempt_id, &slot.dst);
     }
     if let Err(result) = tx.send(result) {
-      context.metrics.record_ssh_channel_open_late_response();
+      if context.kind.records_metrics() {
+        context.metrics.record_ssh_channel_open_late_response();
+      }
       if let Ok(channel) = result {
         log::info!(
-          "trace={} SSH channel-open #{} for {} was confirmed late after {}; nobody was waiting any more; closing orphan channel",
+          "trace={} {} SSH channel-open #{} for {} was confirmed late after {}; nobody was waiting any more; closing orphan channel",
           context.trace_id,
+          context.kind.label(),
           context.open_id,
           slot.dst,
           human_duration(attempt_started_at.elapsed())
@@ -280,8 +317,9 @@ pub(super) async fn open_channel(
         channel.close().await;
       } else {
         log::info!(
-          "trace={} SSH channel-open #{} for {} received a late rejection/error after caller cancellation/timeout ({})",
+          "trace={} {} SSH channel-open #{} for {} received a late rejection/error after caller cancellation/timeout ({})",
           context.trace_id,
+          context.kind.label(),
           context.open_id,
           slot.dst,
           human_duration(attempt_started_at.elapsed())
@@ -369,7 +407,10 @@ where
 /// under this specific attempt, which a fresh session might well fix.
 pub(super) fn classify_channel_open_error(e: russh::Error) -> OpenError {
   match e {
-    russh::Error::ChannelOpenFailure(failure) => OpenError::Rejected(describe_open_failure(&failure)),
+    russh::Error::ChannelOpenFailure(failure) => OpenError::Rejected {
+      reason: describe_open_failure(&failure),
+      failure,
+    },
     russh::Error::SendError => OpenError::SessionGone("session closed".to_owned()),
     e => OpenError::SessionGone(e.to_string()),
   }
@@ -394,3 +435,15 @@ pub(super) fn describe_open_failure(failure: &russh::ChannelOpenFailure) -> Stri
 #[cfg(test)]
 #[path = "../tests/ssh_connector/channel.rs"]
 mod tests;
+
+#[cfg(test)]
+mod channel_open_kind_tests {
+  use super::ChannelOpenKind;
+
+  #[test]
+  fn health_probes_do_not_pollute_proxy_channel_open_metrics() {
+    assert!(ChannelOpenKind::Proxy.records_metrics());
+    assert!(!ChannelOpenKind::HealthProbe.records_metrics());
+    assert_eq!(ChannelOpenKind::HealthProbe.label(), "health probe");
+  }
+}

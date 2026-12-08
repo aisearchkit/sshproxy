@@ -199,3 +199,58 @@ fn short_upstream_response_warning_heuristic_has_explicit_boundaries() {
   ));
   assert!(!is_suspicious_short_upstream_response(stats, Duration::from_secs(5)));
 }
+
+#[test]
+fn tunnel_reset_diagnostics_identify_the_observed_io_endpoint_and_operation() {
+  use crate::tunnel::{Direction, IoOperation};
+  use std::io::ErrorKind;
+
+  assert_eq!(
+    tunnel_io_cause(
+      ErrorKind::ConnectionReset,
+      Some(Direction::ClientToUpstream),
+      Some(IoOperation::Read)
+    ),
+    "the local client connection was reset while reading client data"
+  );
+  assert_eq!(
+    tunnel_io_cause(
+      ErrorKind::ConnectionReset,
+      Some(Direction::ClientToUpstream),
+      Some(IoOperation::Write)
+    ),
+    "the SSH channel write was reset while forwarding client data"
+  );
+  assert_eq!(
+    tunnel_io_cause(
+      ErrorKind::ConnectionReset,
+      Some(Direction::UpstreamToClient),
+      Some(IoOperation::Read)
+    ),
+    "the SSH channel read was reset while receiving upstream data"
+  );
+  assert_eq!(
+    tunnel_io_cause(
+      ErrorKind::ConnectionReset,
+      Some(Direction::UpstreamToClient),
+      Some(IoOperation::Write)
+    ),
+    "the local client connection was reset while writing upstream data"
+  );
+}
+
+#[test]
+fn tunnel_io_diagnostics_explain_an_error_after_upstream_eof() {
+  let error = crate::tunnel::CopyError {
+    source: std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    client_to_upstream: 14627,
+    upstream_to_client: 9067,
+    first_eof: Some(crate::tunnel::Direction::UpstreamToClient),
+    direction: Some(crate::tunnel::Direction::ClientToUpstream),
+    operation: Some(crate::tunnel::IoOperation::Read),
+  };
+  assert_eq!(
+    tunnel_io_context(&error),
+    Some("upstream had already finished sending; the subsequent client->upstream operation failed")
+  );
+}

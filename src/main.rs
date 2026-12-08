@@ -461,6 +461,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
     preferred,
     window_size: ssh_tuning.window_size,
     max_packet_size: ssh_tuning.max_packet_size,
+    health: ssh_tuning.health.clone(),
     metrics: metrics.clone(),
   };
   let connector = Arc::new(ssh_connector::Connector::new(ssh_config).await);

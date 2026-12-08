@@ -117,6 +117,23 @@ mod endpoint_tests {
     stop(shutdown, server).await;
   }
 
+  #[test]
+  fn ssh_network_probe_status_and_counters_are_exported() {
+    let metrics = Metrics::new();
+    assert_eq!(metrics.set_ssh_network_probe_status(2), 0);
+    metrics.record_ssh_network_probe(true);
+    metrics.record_ssh_network_probe(false);
+    assert_eq!(metrics.set_ssh_network_probe_status(3), 2);
+    let rendered = metrics.render();
+    assert!(rendered.contains("sshproxy_ssh_network_probe_status 3"));
+    assert!(rendered.contains("sshproxy_ssh_network_probe_success_total 1"));
+    assert!(rendered.contains("sshproxy_ssh_network_probe_failure_total 1"));
+    metrics.record_ssh_lost();
+    assert_eq!(metrics.ssh_network_probe_status(), 1);
+    metrics.record_ssh_established();
+    assert_eq!(metrics.ssh_network_probe_status(), 2);
+  }
+
   #[tokio::test]
   async fn channel_open_metrics_distinguish_timeout_from_late_server_response() {
     let metrics = Metrics::new();

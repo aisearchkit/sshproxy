@@ -115,7 +115,10 @@ mod open_error_tests {
       russh::ChannelOpenFailure::ConnectFailed,
     ));
     match err {
-      OpenError::Rejected(reason) => assert!(reason.contains("unreachable"), "{reason}"),
+      OpenError::Rejected { reason, failure } => {
+        assert_eq!(failure, russh::ChannelOpenFailure::ConnectFailed);
+        assert!(reason.contains("unreachable"), "{reason}");
+      }
       _ => panic!("ConnectFailed must be reported as a rejection, never as a lost session"),
     }
   }

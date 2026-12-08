@@ -10,13 +10,21 @@
 //! have made those visible in real time instead.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 const ORD: Ordering = Ordering::Relaxed;
+
+pub const SSH_NETWORK_PROBE_DISABLED: u8 = 0;
+pub const SSH_NETWORK_PROBE_SSH_DOWN: u8 = 1;
+pub const SSH_NETWORK_PROBE_UNKNOWN: u8 = 2;
+pub const SSH_NETWORK_PROBE_REACHABLE: u8 = 3;
+pub const SSH_NETWORK_PROBE_UNAVAILABLE: u8 = 4;
+pub const SSH_NETWORK_PROBE_REJECTED: u8 = 5;
+pub const SSH_NETWORK_PROBE_ERROR: u8 = 6;
 
 enum ConnKind {
   Socks5,
@@ -75,6 +83,9 @@ pub struct Metrics {
   http_total: AtomicU64,
   http_failed: AtomicU64,
   ssh_session_up: AtomicBool,
+  ssh_network_probe_status: AtomicU8,
+  ssh_network_probe_success_total: AtomicU64,
+  ssh_network_probe_failure_total: AtomicU64,
   ssh_session_established_at: Mutex<Option<Instant>>,
   ssh_session_established_before: AtomicBool,
   ssh_reconnects_total: AtomicU64,
@@ -123,6 +134,9 @@ impl Metrics {
       http_total: AtomicU64::new(0),
       http_failed: AtomicU64::new(0),
       ssh_session_up: AtomicBool::new(false),
+      ssh_network_probe_status: AtomicU8::new(SSH_NETWORK_PROBE_DISABLED),
+      ssh_network_probe_success_total: AtomicU64::new(0),
+      ssh_network_probe_failure_total: AtomicU64::new(0),
       ssh_session_established_at: Mutex::new(None),
       ssh_session_established_before: AtomicBool::new(false),
       ssh_reconnects_total: AtomicU64::new(0),
@@ -173,8 +187,29 @@ impl Metrics {
     self.http_failed.fetch_add(1, ORD);
   }
 
+  /// 0=disabled, 1=SSH down, 2=unknown, 3=reachable, 4=path unavailable,
+  /// 5=SSH server rejected the probe, 6=local probe error.
+  pub fn set_ssh_network_probe_status(&self, status: u8) -> u8 {
+    self.ssh_network_probe_status.swap(status, ORD)
+  }
+
+  pub fn ssh_network_probe_status(&self) -> u8 {
+    self.ssh_network_probe_status.load(ORD)
+  }
+
+  pub fn record_ssh_network_probe(&self, success: bool) {
+    if success {
+      self.ssh_network_probe_success_total.fetch_add(1, ORD);
+    } else {
+      self.ssh_network_probe_failure_total.fetch_add(1, ORD);
+    }
+  }
+
   pub fn record_ssh_established(&self) {
     self.ssh_session_up.store(true, ORD);
+    if self.ssh_network_probe_status.load(ORD) != SSH_NETWORK_PROBE_DISABLED {
+      self.ssh_network_probe_status.store(SSH_NETWORK_PROBE_UNKNOWN, ORD);
+    }
     let now = Instant::now();
     *self.ssh_session_established_at.lock().unwrap() = Some(now);
     *self.ssh_state_since.lock().unwrap() = now;
@@ -188,6 +223,9 @@ impl Metrics {
 
   pub fn record_ssh_lost(&self) {
     self.ssh_session_up.store(false, ORD);
+    if self.ssh_network_probe_status.load(ORD) != SSH_NETWORK_PROBE_DISABLED {
+      self.ssh_network_probe_status.store(SSH_NETWORK_PROBE_SSH_DOWN, ORD);
+    }
     *self.ssh_state_since.lock().unwrap() = Instant::now();
   }
 
@@ -361,6 +399,27 @@ impl Metrics {
       "Destinations currently blocked locally because they crashed the SSH session (non-UTF-8 rejection reason).",
       "gauge",
       poisoned_now.to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_network_probe_status",
+      "SSH-side private network probe status: 0=disabled, 1=SSH down, 2=unknown, 3=reachable, 4=path unavailable, 5=SSH server rejected probe, 6=local probe error.",
+      "gauge",
+      self.ssh_network_probe_status.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_network_probe_success_total",
+      "Successful private network TCP probes opened through the SSH server.",
+      "counter",
+      self.ssh_network_probe_success_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_network_probe_failure_total",
+      "Unsuccessful private-network probe attempts, including server rejections and local probe errors.",
+      "counter",
+      self.ssh_network_probe_failure_total.load(ORD).to_string(),
     );
     write_metric(
       &mut out,

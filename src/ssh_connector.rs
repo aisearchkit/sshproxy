@@ -39,11 +39,13 @@ use crate::log_throttle::human_duration;
 
 mod admission;
 mod channel;
+mod health;
 mod pending;
 mod session;
 use admission::TunnelAdmission;
 pub use channel::ChannelConn;
-use channel::{OpenContext, OpenError, open_channel};
+use channel::{ChannelOpenKind, OpenContext, OpenError, open_channel};
+use health::{enrich_destination_rejection, network_health_loop};
 #[cfg(test)]
 use pending::{MAX_PENDING_OPEN_REQUESTS, POISON_COOLDOWN_MAX, POISON_COOLDOWN_MIN};
 use pending::{POISON_PROBE_INTERVAL, POISON_QUIET_RESET};
@@ -73,6 +75,7 @@ pub struct Config {
   pub preferred: russh::Preferred,
   pub window_size: u32,
   pub max_packet_size: u32,
+  pub health: Option<crate::config::ResolvedSshHealthConfig>,
   pub metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -139,6 +142,7 @@ pub struct Connector {
   current: Arc<ArcSwapOption<HandleGeneration>>,
   changed: Arc<Notify>,
   join: Mutex<Option<JoinHandle<()>>>,
+  health_join: Mutex<Option<JoinHandle<()>>>,
   shutdown_tx: watch::Sender<bool>,
   admission: TunnelAdmission,
   /// Destinations whose channel-open request coincided with russh tearing down the
@@ -165,8 +169,25 @@ impl Connector {
     let current = Arc::new(ArcSwapOption::from(None));
     let changed = Arc::new(Notify::new());
     let metrics = config.metrics.clone();
+    let health = config.health.clone();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let join = tokio::spawn(connector_loop(config, current.clone(), changed.clone(), shutdown_rx));
+    let join = tokio::spawn(connector_loop(
+      config,
+      current.clone(),
+      changed.clone(),
+      shutdown_rx.clone(),
+    ));
+    let pending_opens = Arc::new(PendingOpens::default());
+    let health_join = health.map(|health| {
+      metrics.set_ssh_network_probe_status(crate::metrics::SSH_NETWORK_PROBE_UNKNOWN);
+      tokio::spawn(network_health_loop(
+        current.clone(),
+        pending_opens.clone(),
+        metrics.clone(),
+        health,
+        shutdown_rx,
+      ))
+    });
     let poisoned_destinations = Arc::new(Mutex::new(HashMap::<InetAddr, PoisonRecord>::new()));
     {
       let poisoned_destinations = poisoned_destinations.clone();
@@ -184,10 +205,11 @@ impl Connector {
       current,
       changed,
       join: Mutex::new(Some(join)),
+      health_join: Mutex::new(health_join),
       shutdown_tx,
       admission: TunnelAdmission::new(),
       poisoned_destinations,
-      pending_opens: Arc::new(PendingOpens::default()),
+      pending_opens,
       metrics,
     }
   }
@@ -324,12 +346,26 @@ impl Connector {
         }
       }
     }
+    let health_join = self.health_join.lock().unwrap().take();
+    if let Some(mut join) = health_join {
+      match tokio::time::timeout(Duration::from_secs(5), &mut join).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("SSH network health monitor failed during shutdown: {error}"),
+        Err(_) => {
+          log::warn!("SSH network health monitor shutdown timed out; aborting task");
+          join.abort();
+        }
+      }
+    }
   }
 }
 
 impl Drop for Connector {
   fn drop(&mut self) {
     if let Some(join) = self.join.get_mut().unwrap().take() {
+      join.abort();
+    }
+    if let Some(join) = self.health_join.get_mut().unwrap().take() {
       join.abort();
     }
   }
@@ -525,6 +561,7 @@ impl Connector {
         src,
         channel_deadline,
         OpenContext {
+          kind: ChannelOpenKind::Proxy,
           proxy_started_at: started,
           admitted_at,
           open_id,
@@ -542,7 +579,10 @@ impl Connector {
             Some(self.metrics.clone()),
           ));
         }
-        Err(OpenError::Rejected(reason)) => return Err(ConnectError::Rejected { reason }),
+        Err(OpenError::Rejected { failure, reason }) => {
+          let reason = enrich_destination_rejection(&failure, reason, self.metrics.ssh_network_probe_status());
+          return Err(ConnectError::Rejected { reason });
+        }
         Err(OpenError::TaskFailed(detail)) => {
           log::error!("trace={trace_id} SSH channel-open #{open_id} background task failed for {dst}: {detail}");
           return Err(ConnectError::ChannelOpenTaskFailed { detail });

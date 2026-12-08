@@ -72,6 +72,38 @@ mod ssh_tuning_tests {
   }
 
   #[test]
+  fn ssh_health_probe_parses_and_validates_configuration() {
+    let yaml = "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\nhealth:\n  probe: 192.168.3.20:443\n  interval: 10s\n  timeout: 2s\n  failure_threshold: 2\n";
+    let config: SshConfig = serde_saphyr::from_reader(yaml.as_bytes()).unwrap();
+    let health = config.health.unwrap();
+    assert_eq!(health.probe.to_string(), "192.168.3.20:443");
+    assert_eq!(health.interval, Duration::from_secs(10));
+    assert_eq!(health.timeout, Duration::from_secs(2));
+    assert_eq!(health.failure_threshold, 2);
+
+    let defaults: SshConfig = serde_saphyr::from_reader(
+      "user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\nhealth:\n  probe: 10.0.0.10:443\n".as_bytes(),
+    ).unwrap();
+    let defaults = defaults.health.unwrap();
+    assert_eq!(defaults.interval, DEFAULT_SSH_HEALTH_INTERVAL);
+    assert_eq!(defaults.timeout, DEFAULT_SSH_HEALTH_TIMEOUT);
+    assert_eq!(defaults.failure_threshold, 3);
+
+    for health in [
+      "probe: 192.168.3.20\n",   // a port is required
+      "probe: 192.168.3.20:0\n", // port zero is not a connectable service
+      "probe: 192.168.3.20:443\ninterval: 1s\n",
+      "probe: 192.168.3.20:443\ntimeout: 20s\ninterval: 5s\n",
+      "probe: 192.168.3.20:443\nfailure_threshold: 0\n",
+    ] {
+      let yaml =
+        format!("user: u\nidentity_file: /k\nserver: ssh.example.com\nserver_public_key_file: /p\nhealth:\n  {health}");
+      let parsed: Result<SshConfig, _> = serde_saphyr::from_reader(yaml.as_bytes());
+      assert!(parsed.is_err(), "accepted invalid health config: {yaml}");
+    }
+  }
+
+  #[test]
   fn resolved_ssh_tuning_applies_defaults_once() {
     let raw: SshConfig = serde_saphyr::from_reader(
       "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\n".as_bytes(),

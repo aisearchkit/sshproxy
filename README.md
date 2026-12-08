@@ -24,6 +24,12 @@ ssh:
   identity_file: ~/.ssh/id_ed25519
   server: ssh.example.com:22
   server_public_key_file: ~/.ssh/ssh.example.com.pub
+  # Optional: a stable TCP service reachable only through the VPN/private network.
+  # health:
+  #   probe: 10.0.0.10:443
+  #   interval: 15s
+  #   timeout: 3s
+  #   failure_threshold: 3
 ```
 
 Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.1:3080`.
@@ -37,7 +43,7 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 - HTTP request headers have a 30-second client-read deadline and a 64 KiB size limit; forwarding the complete request (headers and body) has a 60-second send deadline, followed by a separate 10-second upstream response-header deadline. There is no upstream-handshake timer because Hyper's HTTP/1 handshake is local setup, not network I/O.
 - SOCKS5 negotiation defaults to 10 seconds. SSH tunnel establishment has separate 10-second Session-readiness and Channel-open phase limits, under a 30-second total setup deadline. All stages are independently configurable.
 - SIGINT/SIGTERM stop listeners and drain active connections for up to 30 seconds before forced shutdown.
-- SSH keepalives detect silent dead links; reconnect backoff prevents rapid reconnect storms.
+- SSH keepalives detect silent dead links; reconnect backoff prevents rapid reconnect storms. Optional `ssh.health` probes a stable private-network TCP endpoint through the SSH server, independently of the SSH keepalive. Three consecutive failures (configurable) mark the private path unavailable without reconnecting SSH; a successful probe restores the reachable state.
 
 ## Diagnostics
 
@@ -45,6 +51,8 @@ CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS 
 
 Every accepted SOCKS5 request and every HTTP forward/CONNECT request gets a process-wide `trace=<id>`. The same ID appears in proxy lifecycle logs, SSH channel-open logs (including slow and late replies), and tunnel completion/error logs. At `RUST_LOG=trace`, HTTP Forward logs the upstream response status when headers arrive, then records response-body completion with data-byte count and elapsed time; body read errors remain warnings, while a body dropped before end-of-stream is a debug diagnostic. These records distinguish receiving response headers from the upstream response body stream reaching its end; they do not claim that the downstream TCP socket has flushed every byte. At the default `RUST_LOG=info`, normal per-connection lifecycle records are suppressed; warnings and errors remain visible, as do slow SSH channel opens (500 ms or longer) and recovery events. Use `RUST_LOG=trace` to show every connection lifecycle stage, including successful HTTP CONNECT, SOCKS5, and HTTP Forward requests, response-body completion, and normal tunnel closure. Use the trace ID to join the events for one request; use `/metrics` for fleet-wide latency and backlog trends.
 Request and response headers, bodies, URL paths and query strings are not written to proxy logs. `Proxy-Authorization` is removed before forwarding; end-to-end `Authorization` and `Cookie` headers are forwarded without being logged. SSH private-key contents are never included in parser or authentication diagnostics.
+
+When `ssh.health` is configured, `/metrics` exports `sshproxy_ssh_network_probe_status` (0=disabled, 1=SSH down, 2=unknown/transient failure, 3=private path reachable, 4=path unavailable, 5=SSH server rejected the probe, 6=local probe error) plus success/failure counters. `ConnectFailed` for a business destination is annotated with the latest probe state. RFC 4254 exposes only a generic `ConnectFailed` reason, so even with a healthy probe sshproxy cannot prove whether that particular destination returned `ECONNREFUSED` or failed for a destination-specific routing/DNS reason. The probe endpoint itself must be a stable, normally listening service; if that service stops, its failure is indistinguishable from a private-network outage. The monitor never treats one business destination's failure as a VPN outage and never reconnects an otherwise healthy SSH Session.
 
 For full per-connection lifecycle details, run with `RUST_LOG=trace`:
 

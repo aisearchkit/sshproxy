@@ -302,6 +302,51 @@ pub struct TunnelIoFailure {
   pub peer_eof_kind: Option<crate::async_close::PeerEofKind>,
 }
 
+/// Describe where an I/O error was observed, rather than attributing every reset to
+/// the destination. The copy direction is the direction of data, not the socket end
+/// that necessarily initiated the close.
+fn tunnel_io_cause(
+  kind: io::ErrorKind,
+  direction: Option<crate::tunnel::Direction>,
+  operation: Option<crate::tunnel::IoOperation>,
+) -> &'static str {
+  use crate::tunnel::{Direction, IoOperation};
+
+  match (kind, direction, operation) {
+    (io::ErrorKind::ConnectionReset, Some(Direction::ClientToUpstream), Some(IoOperation::Read)) => {
+      "the local client connection was reset while reading client data"
+    }
+    (io::ErrorKind::ConnectionReset, Some(Direction::ClientToUpstream), Some(IoOperation::Write)) => {
+      "the SSH channel write was reset while forwarding client data"
+    }
+    (io::ErrorKind::ConnectionReset, Some(Direction::UpstreamToClient), Some(IoOperation::Read)) => {
+      "the SSH channel read was reset while receiving upstream data"
+    }
+    (io::ErrorKind::ConnectionReset, Some(Direction::UpstreamToClient), Some(IoOperation::Write)) => {
+      "the local client connection was reset while writing upstream data"
+    }
+    (io::ErrorKind::UnexpectedEof, _, _) => "the tunnel ended with an unexpected EOF",
+    (io::ErrorKind::ConnectionAborted, _, _) => "the TCP connection was aborted",
+    (io::ErrorKind::BrokenPipe, _, _) => "the peer closed the connection while data was being written",
+    (io::ErrorKind::ConnectionReset, _, _) => "a connection reset was observed during tunnel I/O",
+    _ => "the tunnel encountered an I/O error",
+  }
+}
+
+fn tunnel_io_context(error: &crate::tunnel::CopyError) -> Option<&'static str> {
+  use crate::tunnel::Direction;
+
+  match (error.first_eof, error.direction) {
+    (Some(Direction::UpstreamToClient), Some(Direction::ClientToUpstream)) => {
+      Some("upstream had already finished sending; the subsequent client->upstream operation failed")
+    }
+    (Some(Direction::ClientToUpstream), Some(Direction::UpstreamToClient)) => {
+      Some("client had already finished sending; the subsequent upstream->client operation failed")
+    }
+    _ => None,
+  }
+}
+
 impl ConnectReporter {
   fn peer_eof_label(kind: Option<crate::async_close::PeerEofKind>) -> &'static str {
     match kind {
@@ -474,14 +519,9 @@ impl ConnectReporter {
     let cause = if ssh_lost {
       "the SSH session was invalidated while this tunnel was active"
     } else {
-      match error.source.kind() {
-        io::ErrorKind::UnexpectedEof => "the tunnel ended with an unexpected EOF",
-        io::ErrorKind::ConnectionReset => "the TCP peer or an intermediate network device reset the connection",
-        io::ErrorKind::ConnectionAborted => "the TCP connection was aborted",
-        io::ErrorKind::BrokenPipe => "the peer closed the connection while data was being written",
-        _ => "the tunnel encountered an I/O error",
-      }
+      tunnel_io_cause(error.source.kind(), error.direction, error.operation)
     };
+    let context = tunnel_io_context(error);
     let first_eof = error.first_eof.map_or("not observed", |direction| {
       Self::first_eof_label(direction, failure.peer_eof_kind)
     });
@@ -497,6 +537,10 @@ impl ConnectReporter {
         .operation
         .map_or_else(|| "unknown".to_string(), |operation| operation.to_string())
     );
+    if let Some(context) = context {
+      msg.push_str("; ");
+      msg.push_str(context);
+    }
     if let Some(FailureLine {
       failures,
       over,
