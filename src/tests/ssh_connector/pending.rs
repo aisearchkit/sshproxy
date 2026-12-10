@@ -107,6 +107,78 @@ mod pending_open_tests {
     drop((first, second));
   }
 
+  #[tokio::test]
+  async fn a_new_request_waits_for_an_unanswered_open_instead_of_failing_immediately() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("wait-for-answer.example");
+    let first = pending.acquire(1, &dst).unwrap();
+    pending.mark_timed_out(1, first.attempt_id, &dst);
+
+    let waiting = {
+      let pending = pending.clone();
+      let dst = dst.clone();
+      tokio::spawn(async move {
+        pending
+          .wait_until_unblocked(1, &dst, Instant::now() + Duration::from_secs(1))
+          .await
+      })
+    };
+    tokio::task::yield_now().await;
+
+    pending.mark_answered(1, first.attempt_id, &dst);
+    assert!(
+      waiting.await.unwrap(),
+      "a late server answer should release waiting callers"
+    );
+    let next = pending
+      .acquire(1, &dst)
+      .expect("the next caller can now submit its own open");
+    drop((first, next));
+  }
+
+  #[tokio::test]
+  async fn waiting_request_is_released_when_the_old_session_drops_the_pending_slot() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("wait-for-session-drop.example");
+    let first = pending.acquire(1, &dst).unwrap();
+    pending.mark_timed_out(1, first.attempt_id, &dst);
+
+    let waiting = {
+      let pending = pending.clone();
+      let dst = dst.clone();
+      tokio::spawn(async move {
+        pending
+          .wait_until_unblocked(1, &dst, Instant::now() + Duration::from_secs(1))
+          .await
+      })
+    };
+    tokio::task::yield_now().await;
+
+    drop(first);
+    assert!(
+      waiting.await.unwrap(),
+      "session teardown must release the destination wait"
+    );
+    let next = pending.acquire(1, &dst).expect("a replacement open can be admitted");
+    drop(next);
+  }
+
+  #[tokio::test]
+  async fn waiting_request_respects_its_deadline() {
+    let pending = Arc::new(PendingOpens::default());
+    let dst = dst("wait-deadline.example");
+    let first = pending.acquire(1, &dst).unwrap();
+    pending.mark_timed_out(1, first.attempt_id, &dst);
+
+    assert!(
+      !pending
+        .wait_until_unblocked(1, &dst, Instant::now() + Duration::from_millis(10))
+        .await,
+      "a permanently unanswered open must not hold a request beyond its deadline"
+    );
+    drop(first);
+  }
+
   #[test]
   fn pending_state_is_isolated_between_session_generations() {
     let pending = Arc::new(PendingOpens::default());

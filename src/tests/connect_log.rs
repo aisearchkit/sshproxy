@@ -185,6 +185,7 @@ fn short_upstream_response_warning_heuristic_has_explicit_boundaries() {
     client_to_upstream: 2744,
     upstream_to_client: 4095,
     first_eof: crate::tunnel::Direction::UpstreamToClient,
+    timeline: crate::tunnel::Timeline::default(),
   };
   assert!(is_suspicious_short_upstream_response(
     stats,
@@ -248,6 +249,7 @@ fn tunnel_io_diagnostics_explain_an_error_after_upstream_eof() {
     first_eof: Some(crate::tunnel::Direction::UpstreamToClient),
     direction: Some(crate::tunnel::Direction::ClientToUpstream),
     operation: Some(crate::tunnel::IoOperation::Read),
+    timeline: crate::tunnel::Timeline::default(),
   };
   assert_eq!(
     tunnel_io_context(&error),

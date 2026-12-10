@@ -516,14 +516,55 @@ impl Connector {
       // spawning requests against a dead handle during the teardown window.
       last_session_id = Some(generation.id);
 
-      let slot_result = self.pending_opens.acquire(generation.id, dst);
-      if Instant::now() >= total_deadline {
-        self.metrics.record_ssh_tunnel_setup_timeout();
-        return Err(ConnectError::SetupTimeout {
-          waited: started.elapsed(),
-        });
-      }
-      let slot = slot_result?;
+      // If an earlier open to this destination timed out locally but is still
+      // outstanding on the SSH server, wait for its answer instead of immediately
+      // failing this browser request with 504. We still never enqueue overlapping
+      // opens while sshd is processing an unanswered request for the same target.
+      let trace_id = crate::trace::current().map_or(0, |trace| trace.id);
+      let slot = loop {
+        match self.pending_opens.acquire(generation.id, dst) {
+          Ok(slot) => break slot,
+          Err(ConnectError::Suspended) => {
+            let wait_started = Instant::now();
+            let wait_deadline = phase_deadline(wait_started, timeouts.channel_open, total_deadline);
+            log::debug!(
+              "trace={trace_id} waiting for an earlier unanswered SSH channel-open to {dst} on session #{} before retrying",
+              generation.id
+            );
+            if !self
+              .pending_opens
+              .wait_until_unblocked(generation.id, dst, wait_deadline)
+              .await
+            {
+              if Instant::now() >= total_deadline {
+                self.metrics.record_ssh_tunnel_setup_timeout();
+                return Err(ConnectError::SetupTimeout {
+                  waited: started.elapsed(),
+                });
+              }
+              self.metrics.record_ssh_channel_open_timed_out();
+              log::debug!(
+                "trace={trace_id} waiting for the earlier SSH channel-open to {dst} timed out after {}; no duplicate request was sent",
+                human_duration(wait_started.elapsed())
+              );
+              return Err(ConnectError::OpenTimeout {
+                waited: wait_started.elapsed(),
+              });
+            }
+            log::debug!(
+              "trace={trace_id} earlier SSH channel-open to {dst} is no longer pending; retrying on session #{}",
+              generation.id
+            );
+          }
+          Err(error) => return Err(error),
+        }
+        if Instant::now() >= total_deadline {
+          self.metrics.record_ssh_tunnel_setup_timeout();
+          return Err(ConnectError::SetupTimeout {
+            waited: started.elapsed(),
+          });
+        }
+      };
       let admitted_at = Instant::now();
       if admitted_at >= total_deadline {
         self.metrics.record_ssh_tunnel_setup_timeout();
@@ -533,7 +574,6 @@ impl Connector {
       }
       let open_id = CHANNEL_OPEN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
       let trace = crate::trace::current().unwrap_or_else(crate::trace::TraceContext::new);
-      let trace_id = trace.id;
       let trace_elapsed = trace.started_at.elapsed();
       let same_destination_in_flight = self.pending_opens.in_flight_for(generation.id, dst);
       let connector_wait = admitted_at.duration_since(started);

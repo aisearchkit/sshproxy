@@ -51,6 +51,18 @@ fn is_suspicious_short_upstream_response(stats: crate::tunnel::Stats, after: Dur
   stats.upstream_to_client < 4096 && after < Duration::from_secs(5)
 }
 
+fn tunnel_timeline_fields(timeline: crate::tunnel::Timeline) -> String {
+  let elapsed = |value: Option<Duration>| value.map_or_else(|| "-".to_string(), human_duration);
+  format!(
+    "close_timeline={{client_eof_read:{} client_eof_forwarded:{} upstream_eof_read:{} upstream_eof_forwarded:{} io_error:{}}}",
+    elapsed(timeline.client_eof_observed_after),
+    elapsed(timeline.client_eof_forwarded_after),
+    elapsed(timeline.upstream_eof_observed_after),
+    elapsed(timeline.upstream_eof_forwarded_after),
+    elapsed(timeline.io_error_observed_after),
+  )
+}
+
 struct DestinationStreak {
   failures: u32,
   first_at: Instant,
@@ -386,10 +398,11 @@ impl ConnectReporter {
   ) {
     let line = self.empty_closes.failure(dst, Instant::now(), self.interval);
     let base = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {} bytes; upstream closed its send side: {})",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: closed after {} with no reply (client sent {} bytes; upstream closed its send side: {}); {}",
       human_duration(after),
       completion.stats.client_to_upstream,
-      Self::peer_eof_label(completion.peer_eof_kind)
+      Self::peer_eof_label(completion.peer_eof_kind),
+      tunnel_timeline_fields(completion.stats.timeline)
     );
     match line {
       Some(FailureLine {
@@ -448,10 +461,11 @@ impl ConnectReporter {
       let line = self.tunnel_errors.failure(dst, Instant::now(), self.interval);
       let eof_source = Self::peer_eof_label(peer_eof_kind);
       let msg = format!(
-        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream finished sending before the client ({eof_source}) after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it",
+        "trace={trace_id} #{conn_nr} {proto} {dst}: upstream finished sending before the client ({eof_source}) after {}; client->upstream {} bytes, upstream->client {} bytes. A short upstream response can cause TLS clients to report UNEXPECTED_EOF; CONNECT traffic is encrypted, so sshproxy cannot inspect the TLS alert or identify which network hop closed it; {}",
         human_duration(after),
         stats.client_to_upstream,
-        stats.upstream_to_client
+        stats.upstream_to_client,
+        tunnel_timeline_fields(stats.timeline)
       );
       if let Some(FailureLine {
         failures,
@@ -484,18 +498,20 @@ impl ConnectReporter {
       if stats.first_eof == crate::tunnel::Direction::UpstreamToClient {
         log::trace!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream finished sending first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed; upstream finished sending first ({}) after {}; client->upstream {} bytes, upstream->client {} bytes; {}",
           Self::peer_eof_label(peer_eof_kind),
-          human_duration(after), stats.client_to_upstream, stats.upstream_to_client
+          human_duration(after), stats.client_to_upstream, stats.upstream_to_client,
+          tunnel_timeline_fields(stats.timeline)
         );
       } else {
         log::trace!(
           target: TARGET,
-          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed after {}; client->upstream {} bytes, upstream->client {} bytes; {}",
+          "trace={trace_id} #{conn_nr} {proto} {dst}: tunnel completed after {}; client->upstream {} bytes, upstream->client {} bytes; {}; {}",
           human_duration(after),
           stats.client_to_upstream,
           stats.upstream_to_client,
-          Self::first_eof_label(stats.first_eof, peer_eof_kind)
+          Self::first_eof_label(stats.first_eof, peer_eof_kind),
+          tunnel_timeline_fields(stats.timeline)
         );
       }
     }
@@ -526,7 +542,7 @@ impl ConnectReporter {
       Self::first_eof_label(direction, failure.peer_eof_kind)
     });
     let mut msg = format!(
-      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first side to finish sending: {first_eof}; copy stage: {} {}; I/O: {error}",
+      "trace={trace_id} #{conn_nr} {proto} {dst}: {cause} after {}; client->upstream {} bytes, upstream->client {} bytes, first side to finish sending: {first_eof}; copy stage: {} {}; I/O: {error}; {}",
       human_duration(after),
       error.client_to_upstream,
       error.upstream_to_client,
@@ -535,7 +551,8 @@ impl ConnectReporter {
         .map_or_else(|| "unknown".to_string(), |direction| direction.to_string()),
       error
         .operation
-        .map_or_else(|| "unknown".to_string(), |operation| operation.to_string())
+        .map_or_else(|| "unknown".to_string(), |operation| operation.to_string()),
+      tunnel_timeline_fields(error.timeline)
     );
     if let Some(context) = context {
       msg.push_str("; ");

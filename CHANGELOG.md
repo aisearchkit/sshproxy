@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.18] — SSH open retry recovery and tunnel close timelines (2026-12-10)
+
+### Browser retry recovery
+
+- When a channel-open attempt times out locally but remains unanswered by the SSH server, later requests to the same destination now wait for that pending attempt to receive an answer or be released with its Session instead of failing immediately with `Suspended`.
+- After the earlier attempt is no longer pending, the waiting request submits its own channel-open. It does not enqueue overlapping requests while the server may still be processing the unanswered open.
+- Bound the wait by the existing channel-open timeout and overall setup deadline; a permanently unanswered open still times out rather than holding requests indefinitely.
+- Add regression tests for late answers, Session teardown release and deadline expiry.
+- Refresh the lockfile to current compatible, non-yanked releases of `ecdsa`, `serde`, `serde_core`, `serde_derive` and `pin-project-lite`, keeping the dependency audit strict.
+
+### Tunnel close timelines
+
+- Record elapsed times for client/upstream EOF observation and propagation, plus the first tunnel I/O error.
+- Include the timeline in connection-close, short/no-reply and tunnel I/O diagnostics to distinguish a peer EOF from a later reset or other I/O failure.
+- Extend real TCP FIN/RST tests to verify EOF ordering, post-EOF reset classification and upstream cleanup.
+
+### Validation
+
+- 187 application tests passed; 1 test ignored.
+- Clippy with warnings denied, formatting, all-target/all-feature tests and vendored russh channel lifecycle regressions passed.
+- Release checksum tooling tests passed.
+- The browser retry behavior still requires runtime verification through the user's actual browser, SSH server and aTrustVPN path; this release does not claim to resolve unrelated remote destination refusals or upstream EOFs.
+
 ## [0.0.17] — SSH private-network health monitoring and directional tunnel diagnostics (2026-12-08)
 
 - Add an optional SSH-side TCP probe to a stable private-network service, independent of SSH keepalive. Track SSH down, private-path reachable/unavailable, unknown, SSH-server rejection and local probe-error states with configurable interval, timeout and consecutive-failure threshold.

@@ -1,26 +1,26 @@
-# sshproxy 0.0.17 — SSH private-network health monitoring and directional tunnel diagnostics
+# sshproxy 0.0.18 — SSH open retry recovery and tunnel close timelines
 
-sshproxy 0.0.17 adds optional SSH-side private-network reachability monitoring and makes tunnel I/O failures more precise about where an error was observed. It preserves existing proxy forwarding, half-close, reconnect and shutdown behavior.
+sshproxy 0.0.18 improves recovery when a browser retries a destination while an earlier SSH channel-open is still unanswered, and adds elapsed close-timeline diagnostics for tunnel EOF and I/O failures.
 
-## SSH and private-network health monitoring
+## Browser retry recovery
 
-- Add an optional TCP probe through the SSH server to a stable private-network endpoint, independent of SSH keepalives.
-- Report SSH-down, unknown/transient, private-path reachable/unavailable, SSH-server rejection and local probe-error states. Configure probe interval, timeout and consecutive-failure threshold.
-- Export probe status and success/failure counters through Prometheus. Health probes use the normal channel-open lifecycle and pending-open protections without polluting business channel-open metrics or triggering SSH reconnects.
-- Annotate business destination `ConnectFailed` errors with independent probe context while documenting the limits of the generic RFC 4254 failure reason.
+- A locally timed-out but still-pending channel-open no longer causes an immediate `Suspended` failure for a subsequent request to the same destination.
+- The subsequent request waits for the earlier open to receive a response or for its Session slot to be released, then submits its own channel-open.
+- The implementation preserves the no-overlapping-open protection and bounds waiting by the channel-open timeout and total setup deadline.
+- Regression tests cover late server answers, Session teardown and deadline expiry.
+- Refresh the lockfile to compatible, non-yanked `ecdsa`, `serde` and `pin-project-lite` releases; dependency audit passes without expanding the reviewed-warning allowlist.
 
-## Directional tunnel diagnostics
+## Tunnel close timelines
 
-- Attribute `ConnectionReset` to the observed client-side or SSH-channel read/write operation rather than generically blaming the destination or an intermediate network device.
-- When one direction has already sent EOF, explicitly report that the later I/O failure occurred after that half-close.
-- Preserve the existing bidirectional copy, byte accounting, TCP half-close and reset-handling behavior.
+- Record when client/upstream EOF is observed and propagated, and when the first tunnel I/O error occurs.
+- Add these timings to connection close and I/O diagnostics, helping distinguish orderly half-close from a later reset.
+- Extend real TCP FIN/RST coverage for ordering, classification and cleanup.
 
 ## Validation
 
-- 182/182 application tests pass.
-- Clippy with warnings denied, formatting and diff checks pass.
-- Real russh/TCP health-probe integration tests cover private-target reachability, path failure while the SSH Session remains up, and SSH forwarding-policy rejection.
-- Regression tests cover all four reset direction/operation combinations and the upstream-EOF-then-client-reset diagnostic.
-- This release is not a production-readiness sign-off. See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for outstanding environment-specific validation, soak, monitoring and deployment rehearsal requirements.
+- 187 application tests passed; 1 test ignored.
+- Formatting, Clippy with warnings denied, all-target/all-feature tests and vendored russh channel lifecycle regressions passed.
+- Release checksum tooling tests passed.
+- Actual browser + SSH server + aTrustVPN runtime verification remains outstanding. Remote destination refusals and upstream EOFs are separate failure modes and are not claimed as fixed by this change.
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.16...v0.0.17
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.17...v0.0.18

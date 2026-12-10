@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use tokio::sync::Notify;
+use tokio::time::{Instant, timeout_at};
 
 use crate::connector::ConnectError;
 use crate::inet_addr::InetAddr;
@@ -162,6 +163,10 @@ pub(super) struct PendingOpenState {
 #[derive(Default)]
 pub(super) struct PendingOpens {
   pub(super) state: Mutex<PendingOpenState>,
+  /// Shared wakeup for the rare path where a caller is waiting on an unanswered
+  /// open. Keeping this outside per-destination state avoids an allocation on every
+  /// ordinary connection; notifications happen only on late answers or slot release.
+  changed: Notify,
 }
 
 #[derive(Default)]
@@ -236,6 +241,38 @@ impl PendingOpens {
       .map_or(0, |open| open.attempts.len() as u32)
   }
 
+  /// Waits for unanswered opens to this destination to receive a response or be
+  /// released with their SSH session. A new caller must not enqueue another
+  /// direct-tcpip request while the server is still processing an earlier one, but
+  /// failing it immediately makes a transiently slow open look like a hard failure
+  /// to browsers. Register the notification before checking state so an answer
+  /// racing this check cannot be missed.
+  pub(super) async fn wait_until_unblocked(&self, generation_id: u64, dst: &InetAddr, deadline: Instant) -> bool {
+    loop {
+      // Register before checking state, so an answer racing the check cannot be
+      // missed. The mutex guard is confined to the block and never crosses await.
+      let notified = self.changed.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      let blocked = {
+        let state = self.state.lock().unwrap();
+        state.map.get(&(generation_id, dst.clone())).is_some_and(|open| {
+          open
+            .attempts
+            .values()
+            .any(|attempt| *attempt == OpenAttemptState::TimedOut)
+        })
+      };
+      if !blocked {
+        return true;
+      }
+
+      if timeout_at(deadline, notified).await.is_err() {
+        return false;
+      }
+    }
+  }
+
   pub(super) fn mark_timed_out(&self, generation_id: u64, attempt_id: u64, dst: &InetAddr) {
     let mut state = self.state.lock().unwrap();
     if let Some(attempt) = state
@@ -259,6 +296,8 @@ impl PendingOpens {
     {
       *attempt = OpenAttemptState::Answered;
     }
+    drop(state);
+    self.changed.notify_waiters();
   }
 }
 
@@ -276,6 +315,8 @@ impl Drop for OpenSlot {
       state.map.remove(&key);
     }
     state.total_in_flight = state.total_in_flight.saturating_sub(1);
+    drop(state);
+    self.pending.changed.notify_waiters();
   }
 }
 
