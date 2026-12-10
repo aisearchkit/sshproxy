@@ -147,14 +147,18 @@ is upgraded.
 - Native runtime smoke passed on the release binary (`sshproxy 0.0.13`). Real systemd smoke passed on this Box with `LimitNOFILE=65536`, `TimeoutStopSec=35s`, health/readiness/metrics checks and clean SIGTERM stop. These checks used the development Box and a deliberately unavailable SSH endpoint for the systemd-only smoke.
 - No production endpoint, production credentials, production Jump Host, production distribution/unit, operator alert receiver, or production-equivalent 6/24-hour load profile was exercised in this iteration. Those remain operator/environment acceptance items; do not mark Production Ready.
 
-### Current baseline evidence — 2026-12-10 (v0.0.18 prepared, not tagged)
+### Current release-candidate evidence — 2026-12-10 (v0.0.18, not tagged)
 
-- Application test suite: **187 passed, 0 failed, 1 ignored** (standalone release-mode tunnel timeline overhead benchmark).
-- `cargo fmt --all -- --check`, `cargo check --all-targets --locked`, Clippy with `-D warnings`, all-target/all-feature locked tests, dependency audit, locked release build, native runtime smoke and release checksum tooling passed on the prepared baseline.
-- Focused vendored russh regressions passed: channel RX/EOF lifecycle tests and cancellation of channel-open queue reservation.
-- GitHub CI passed at [48453894536](https://github.com/aisearchkit/sshproxy/actions/runs/48453894536); native platform smoke passed at [48453894516](https://github.com/aisearchkit/sshproxy/actions/runs/48453894516). These runs validate commit `aa4f8179d685d832668dca3bf901c2614abf9fe0`, before the current documentation/configuration/test-file organization follow-up; rerun both after that follow-up is committed.
-- The prepared baseline's browser retry fix has not yet been verified against the maintainer's real browser + SSH server + aTrustVPN path. The next release must record that runtime outcome separately.
-- No production destination, production credentials, representative multi-hour traffic profile, operator-approved numeric SLO or separately provisioned disposable VM was exercised. Do not label this baseline Production Ready.
+- Application suite: **187 passed, 0 failed, 1 ignored** (the ignored test is a standalone release-mode tunnel timeline overhead benchmark).
+- `cargo fmt --all -- --check`, `cargo check --all-targets --all-features --locked`, Clippy with `-D warnings`, all-target/all-feature locked tests, dependency audit, locked release build, native runtime smoke, release checksum tests (4/4), deployment transaction tests (11/11), workflow action pin check, Markdown local-link check, and Python/Bash syntax checks passed.
+- Focused vendored russh regressions passed: four channel RX/EOF lifecycle tests and the channel-open queue-reservation cancellation regression.
+- Real OpenSSH integration passed: direct and Jump Host authentication, host-key rejection, credential/log redaction, post-confirmation panic supervision, late channel-open cleanup, low-FD recovery, TLS FIN/RST, channel-open load probes and 1024/2048 concurrent tunnels. Both concurrency runs completed with zero failures; sampled throughput was 1.32/2.02 MiB/s and p95 setup/echo latency was 998/2687 ms. These are local loopback harness numbers, not production SLOs.
+- Channel-open-under-load probes completed 30/30 in each phase. Multi-bulk-channel p95 was 21.1 ms; forced TCP/window backpressure probe p95 was 2.8 ms. The test confirmed the same SSH Session remained active throughout.
+- The 10-second 16-tunnel loopback shutdown soak completed 44,099 round trips with zero failures at 34.44 MiB/s; sampled RTT p50/p95/p99 was 3.57/5.95/8.69 ms. Active HTTP CONNECT/SOCKS5 tunnels drained on SIGTERM; target and Jump Host disconnect callbacks completed; the hard deadline and reconnect cancellation tests passed.
+- Real systemd start/health/readiness/metrics/SIGTERM stop passed; Prometheus rules parsed and Alertmanager delivered the firing alert to the local webhook.
+- GitHub CI passed for the organization follow-up at [48457468623](https://github.com/aisearchkit/sshproxy/actions/runs/48457468623). Native runtime smoke passed on Linux x86_64/ARM64, macOS Intel/Apple Silicon and Windows x86_64 at [48457468555](https://github.com/aisearchkit/sshproxy/actions/runs/48457468555).
+- The optimized release binary built and its native runtime smoke passed. A full `cargo test --release` test-binary link was attempted in the constrained Box but was killed by the environment's memory limit; this command is not part of CI. The normal all-feature test suite and optimized release build both passed.
+- The browser retry fix still needs verification against the maintainer's actual browser + SSH server + aTrustVPN path. No production destination/credentials, representative multi-hour profile, operator-approved numeric SLO or separately provisioned disposable VM was exercised. Do not label this release Production Ready.
 
 ## Production sign-off
 

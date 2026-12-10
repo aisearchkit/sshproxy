@@ -29,6 +29,6 @@ sshproxy 0.0.18 improves recovery when a browser retries a destination while an 
 - Release checksum tooling tests passed (4/4); transactional deployment/rollback tests passed (11/11); local Markdown links, workflow action pins and harness syntax checks passed.
 - Real OpenSSH integration passed, including delayed channel-open, panic supervision, FD exhaustion recovery, TLS FIN/RST, channel-open load probes and 1024/2048 concurrent tunnels.
 - OpenSSH shutdown/soak, signal drain, real systemd lifecycle and Prometheus/Alertmanager webhook delivery tests passed.
-- Native Linux release binary smoke passed. Actual browser + SSH server + aTrustVPN runtime verification remains outstanding. Remote destination refusals and upstream EOFs are separate failure modes and are not claimed as fixed by this change.
+- GitHub CI and the five-target native platform smoke matrix passed for the release-candidate commit. The optimized Linux release binary smoke also passed. Actual browser + SSH server + aTrustVPN runtime verification remains outstanding. Remote destination refusals and upstream EOFs are separate failure modes and are not claimed as fixed by this change.
 
 **Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.17...v0.0.18
