@@ -12,7 +12,7 @@ alone are not evidence that a runtime property has been validated.
 - **Blocked** — validation needs an external environment, credentials, or operator action.
 - **Open** — not yet implemented or tested.
 
-Last reviewed: 2026-12-05. Review scope: the v0.0.13 release candidate, including SSH Session shutdown/admission-barrier and EOF-diagnostic hardening validated on the development Box. The local debug/release suites, OpenSSH integration/shutdown harnesses, native runtime smoke, dependency audit, and systemd service smoke passed. This is not a production sign-off; production endpoint/credential validation, a representative multi-hour soak, and a separately provisioned disposable-VM rollback rehearsal remain pending.
+Last reviewed: 2026-12-10. Historical evidence below is retained as dated records. The current code baseline is commit `aa4f817` (v0.0.18 prepared, not tagged). The application suite has 187 passing tests and 1 ignored benchmark; CI and native-platform smoke passed for that commit. This remains a maintainer/development validation record, not production sign-off. Production endpoint/credential validation, a representative multi-hour soak, a separately provisioned disposable-VM rollback rehearsal and real notification routing remain pending.
 
 ## P0 — Security
 
@@ -146,6 +146,15 @@ is upgraded.
 - Real OpenSSH shutdown suite: active HTTP CONNECT and SOCKS5 tunnels continued transferring during SIGTERM; the pre-accepted SOCKS5 request was rejected; target and Jump Host disconnect callbacks completed; the hard deadline exited after 30,044 ms; reconnect/backoff cancellation passed.
 - Native runtime smoke passed on the release binary (`sshproxy 0.0.13`). Real systemd smoke passed on this Box with `LimitNOFILE=65536`, `TimeoutStopSec=35s`, health/readiness/metrics checks and clean SIGTERM stop. These checks used the development Box and a deliberately unavailable SSH endpoint for the systemd-only smoke.
 - No production endpoint, production credentials, production Jump Host, production distribution/unit, operator alert receiver, or production-equivalent 6/24-hour load profile was exercised in this iteration. Those remain operator/environment acceptance items; do not mark Production Ready.
+
+### Current baseline evidence — 2026-12-10 (v0.0.18 prepared, not tagged)
+
+- Application test suite: **187 passed, 0 failed, 1 ignored** (standalone release-mode tunnel timeline overhead benchmark).
+- `cargo fmt --all -- --check`, `cargo check --all-targets --locked`, Clippy with `-D warnings`, all-target/all-feature locked tests, dependency audit, locked release build, native runtime smoke and release checksum tooling passed on the prepared baseline.
+- Focused vendored russh regressions passed: channel RX/EOF lifecycle tests and cancellation of channel-open queue reservation.
+- GitHub CI passed at [48453894536](https://github.com/aisearchkit/sshproxy/actions/runs/48453894536); native platform smoke passed at [48453894516](https://github.com/aisearchkit/sshproxy/actions/runs/48453894516). These runs validate commit `aa4f8179d685d832668dca3bf901c2614abf9fe0`, before the current documentation/configuration/test-file organization follow-up; rerun both after that follow-up is committed.
+- The prepared baseline's browser retry fix has not yet been verified against the maintainer's real browser + SSH server + aTrustVPN path. The next release must record that runtime outcome separately.
+- No production destination, production credentials, representative multi-hour traffic profile, operator-approved numeric SLO or separately provisioned disposable VM was exercised. Do not label this baseline Production Ready.
 
 ## Production sign-off
 

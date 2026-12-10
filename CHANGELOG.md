@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [0.0.18] — SSH open retry recovery and tunnel close timelines (2026-12-10)
 
+### Repository structure and maintainability
+
+- Split the strict configuration implementation into focused duration/size parsing, proxy schema/default resolution, SSH schema/tuning and path-expansion modules while preserving the `crate::config` facade and existing YAML behavior.
+- Group tunnel regression tests by copy semantics, half-close behavior, real TCP FIN/RST lifecycle and standalone benchmark purpose.
+- Add maintained architecture/ownership and test-strategy documents with request lifecycle, module boundaries, test layers and evidence rules; update development and production-readiness references.
+
 ### Browser retry recovery
 
 - When a channel-open attempt times out locally but remains unanswered by the SSH server, later requests to the same destination now wait for that pending attempt to receive an answer or be released with its Session instead of failing immediately with `Suspended`.
@@ -22,8 +28,10 @@ All notable changes to this project are documented in this file.
 
 - 187 application tests passed; 1 test ignored.
 - Clippy with warnings denied, formatting, all-target/all-feature tests and vendored russh channel lifecycle regressions passed.
-- Release checksum tooling tests passed.
-- The browser retry behavior still requires runtime verification through the user's actual browser, SSH server and aTrustVPN path; this release does not claim to resolve unrelated remote destination refusals or upstream EOFs.
+- Release checksum tooling tests passed (4/4); transactional deployment/rollback tests passed (11/11); local Markdown links, workflow action pins and Python/Bash harness syntax checks passed.
+- Real OpenSSH integration passed, including security/log redaction, injected post-confirmation panic recovery, late channel-open cleanup, FD exhaustion/recovery, TLS FIN/RST, channel-open-under-load, and 1024/2048 concurrent tunnels with zero failures.
+- Real OpenSSH shutdown/soak, SIGINT/SIGTERM drain, systemd lifecycle and Prometheus/Alertmanager webhook delivery tests passed.
+- Native Linux release binary smoke passed. The browser retry behavior still requires runtime verification through the user's actual browser, SSH server and aTrustVPN path; this release does not claim to resolve unrelated remote destination refusals or upstream EOFs.
 
 ## [0.0.17] — SSH private-network health monitoring and directional tunnel diagnostics (2026-12-08)
 

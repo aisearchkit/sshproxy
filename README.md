@@ -95,7 +95,9 @@ The verifier checks every `.tar.gz`/`.zip` archive in the directory and fails if
 
 - [Changelog](CHANGELOG.md)
 - [Configuration reference](CONFIGURATION.md) — timeouts, keepalive, reconnect backoff, jump hosts, SSH algorithms, channel window and metrics.
-- [Development guide](DEVELOPMENT.md) — architecture, validation, protocol regression requirements, and issue/PR workflow.
+- [Development guide](DEVELOPMENT.md) — validation commands, contributor workflow and regression requirements.
+- [Architecture](docs/ARCHITECTURE.md) — module ownership, request lifecycle, resource ownership and invariants.
+- [Test strategy](docs/TESTING.md) — test layers, behavior coverage matrix and performance evidence rules.
 - [Production readiness](PRODUCTION_READINESS.md) — security, recovery, capacity, operations, and release acceptance criteria.
 - [Deployment and operations](deploy/OPERATIONS.md) — systemd hardening, health/readiness endpoints, Prometheus alerts, capacity testing, and upgrade/rollback.
 - [Agent instructions](AGENTS.md) — repository invariants and contributor rules.

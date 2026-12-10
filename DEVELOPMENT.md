@@ -5,7 +5,7 @@
 - Use the toolchain pinned in `rust-toolchain.toml`.
 - Install the `rustfmt` and `clippy` components.
 - `cargo-audit` is required for the dependency audit.
-- The project is a single Rust binary crate; no generated source is required for normal development.
+- The project is a single Rust binary crate; configuration and protocol/test code are grouped into focused submodules; no generated source is required for normal development.
 
 ## Quick start
 
@@ -24,13 +24,15 @@ Run all of the following from the repository root:
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
-cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring
-cargo test --release --all-targets --all-features --locked
+cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring channels::io::rx::tests -- --nocapture
+cargo test --manifest-path vendor/russh/Cargo.toml --lib --locked --no-default-features --features ring client::tests::cancelled_channel_open_queue_reservation_does_not_enqueue_later -- --nocapture
 scripts/check-dependency-audit.sh
 cargo build --locked
+cargo build --features test-fault-injection --locked  # required by the OpenSSH panic-injection harness
 python3 scripts/test-release-checksums.py
 python3 scripts/test-deploy-systemd.py
 scripts/check-workflow-action-pins.sh
+python3 scripts/check-doc-links.py
 scripts/test-signal-shutdown.sh
 scripts/test-openssh-integration.sh  # Linux with openssh-server installed; includes 1024/2048 concurrent real SSH tunnels
 git diff --check
@@ -49,7 +51,7 @@ x86_64/ARM64, macOS Intel/ARM64 and Windows x86_64 (including Ctrl+Break shutdow
 upgrade/rollback for Linux systemd hosts; its failure paths are tested with isolated command
 shims by `scripts/test-deploy-systemd.py`. Run `sudo scripts/test-deploy-systemd-live.sh` only on a disposable Linux VM; it performs a real systemd transaction rehearsal with a temporary pinned-host-key sshd and echo target. This does not validate production credentials or replace a deployment rehearsal on the target distribution.
 
-The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only two exact reviewed informational notices: the wasm32-only unmaintained `chrono` notice and the lockfile-pinned yanked `pin-project-lite` 0.2.17 release; it also asserts that `chrono` is absent from every native release-target dependency graph. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, target/jump host-key mismatch, and invalid client keys. It first runs `scripts/test-channel-open-under-load.py` against the same real SSH session: an idle baseline, one sustained bidirectional bulk channel, multiple simultaneous bulk channels, and a deliberately non-reading destination that forces TCP backpressure on an established channel before new channel-open probes are issued. It records open latency P50/P95/P99/max, success/failure counts, verified payload volume and regression against idle; the integration harness enforces bounded latency ceilings. It then holds 1024 and 2048 concurrent real SSH tunnels for five seconds, samples peak RSS/FDs, and kills sshd while 32 tunnels are active to verify transport invalidation and reconnect. Process-level tests cover SIGINT/SIGTERM, server-initiated closure of idle HTTP keep-alive and metrics connections, real HTTP CONNECT and SOCKS5 tunnel drain, the hard 30-second forced-exit boundary, and low-`RLIMIT_NOFILE` accept recovery. The OpenSSH integration suite also delays a server-side direct-tcpip TCP connect beyond the caller deadline, then verifies a late channel confirmation is closed without killing the SSH Session. CI also validates and runs a real systemd service smoke (when PID 1 is systemd), parses Prometheus rules with `promtool`, and sends a firing alert through Prometheus/Alertmanager to a local webhook. `scripts/soak-socks5.py` provides a sustained bidirectional soak/report for production-equivalent hosts; only a short harness smoke runs in CI, not a production SLO soak. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for systemd, monitoring, rollback and load-test procedures.
+The dependency audit script parses the full RustSec report, fails on all vulnerabilities and unreviewed warnings, and allows only the exact reviewed informational `chrono` unmaintained notice; it also asserts that `chrono` is absent from every native release-target dependency graph. The lockfile is kept on compatible non-yanked releases rather than adding yanked packages to the allowlist. CI runs formatting, Clippy, the locked test suite, the dependency audit, and a debug build. Release workflow builds the supported platform matrix when a version tag is pushed. CI also provisions OpenSSH and runs disposable local-daemon integration tests for direct authentication, pinned host keys, SOCKS5 forwarding, restart/reconnect, two-hop jump forwarding, target/jump host-key mismatch, and invalid client keys. It first runs `scripts/test-channel-open-under-load.py` against the same real SSH session: an idle baseline, one sustained bidirectional bulk channel, multiple simultaneous bulk channels, and a deliberately non-reading destination that forces TCP backpressure on an established channel before new channel-open probes are issued. It records open latency P50/P95/P99/max, success/failure counts, verified payload volume and regression against idle; the integration harness enforces bounded latency ceilings. It then holds 1024 and 2048 concurrent real SSH tunnels for five seconds, samples peak RSS/FDs, and kills sshd while 32 tunnels are active to verify transport invalidation and reconnect. Process-level tests cover SIGINT/SIGTERM, server-initiated closure of idle HTTP keep-alive and metrics connections, real HTTP CONNECT and SOCKS5 tunnel drain, the hard 30-second forced-exit boundary, and low-`RLIMIT_NOFILE` accept recovery. The OpenSSH integration suite also delays a server-side direct-tcpip TCP connect beyond the caller deadline, then verifies a late channel confirmation is closed without killing the SSH Session. CI also validates and runs a real systemd service smoke (when PID 1 is systemd), parses Prometheus rules with `promtool`, and sends a firing alert through Prometheus/Alertmanager to a local webhook. `scripts/soak-socks5.py` provides a sustained bidirectional soak/report for production-equivalent hosts; only a short harness smoke runs in CI, not a production SLO soak. See [production readiness](PRODUCTION_READINESS.md) for the full acceptance matrix and [deployment operations](deploy/OPERATIONS.md) for systemd, monitoring, rollback and load-test procedures.
 
 ### russh Session scheduling diagnostics
 
@@ -97,41 +99,26 @@ The lifecycle is intentionally not implemented as a large generic state machine:
 
 Regression coverage must include: close racing with an admitted channel-open; cancellation of in-flight setup and rejection of requests accepted before SIGTERM but not yet issued as a tunnel; rejection of entries queued after closure; shutdown while the connector is in reconnect backoff; shutdown with an active Session; target and Jump Host disconnect; existing HTTP CONNECT/SOCKS5 tunnels continuing during drain; and the unchanged 30-second forced-exit boundary.
 
-## Architecture map
+## Architecture and module ownership
 
-| Area | Responsibility |
-|---|---|
-| `src/main.rs`, `src/cli.rs`, `src/logging.rs` | Process lifecycle, CLI schema, log routing and file rotation |
-| `src/config.rs` | YAML schema, validation, normalized runtime defaults, durations/sizes, environment expansion |
-| `src/connector.rs` | SSH-independent `Connector` contract, phase-specific `ConnectTimeouts`, typed errors |
-| `src/ssh_connector.rs`, `src/ssh_connector/admission.rs`, `src/ssh_connector/tests/` | SSH connector orchestration, shutdown-safe tunnel admission; configuration, channel, pending-open and lifecycle tests |
-| `src/ssh_connector/session.rs`, `session/lifecycle.rs` | SSH Session generation, authentication, jump-host setup, disconnect handling and reconnect lifecycle |
-| `src/ssh_connector/channel.rs` | One direct-tcpip open, channel metrics, cancellation boundary, late-channel cleanup and panic supervision |
-| `src/ssh_connector/channel/connection.rs` | `ChannelConn` AsyncRead/AsyncWrite, session invalidation and bounded channel close |
-| `src/ssh_connector/pending.rs` | Globally bounded pending opens scoped by SSH Session generation and per-attempt lifecycle, destination poison/cooldown and recovery probes |
-| `src/proxy_listener.rs` | Shared HTTP/SOCKS5 TCP accept lifecycle, aggregate connection admission, task supervision, accept backoff and listener drain |
-| `src/proxy_http.rs`, `src/proxy_http/tests/` | HTTP request dispatch, CONNECT upgrade, protocol-specific connection lifecycle, and tests grouped by lifecycle, request-send/response deadlines, streaming and CONNECT |
-| `src/proxy_http/forward.rs`, `body_progress.rs` | Plain HTTP upstream forwarding, request flush tracking and upstream-task cancellation ownership |
-| `src/proxy_socks5.rs` | SOCKS5 negotiation, CONNECT, reply mapping, tunnel and protocol-specific connection lifecycle |
-| `src/tunnel.rs`, `src/tunnel/tests.rs` | Full-duplex copying, backpressure, half-close and directional-copy regression tests |
-| `src/async_close.rs` | Bounded close handshake and optional peer EOF diagnostic metadata |
-| `src/connect_log.rs`, `src/metrics.rs`, `src/metrics/server.rs` | Connection reporting, independently rate-limited failure classes, metric state and the metrics HTTP endpoint |
-| `src/trace.rs` | Process-wide request IDs and async task-local correlation context |
-| `src/ui.rs`, `src/ui/render.rs` | Terminal lifecycle/log integration and pure status-bar rendering |
+The maintained runtime topology, module ownership boundaries, resource lifecycle and
+critical invariants are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The configuration facade is organized under `src/config/`:
 
-The `Connector` trait is the seam between the protocol adapters and SSH. Tests should use deterministic fake connectors rather than requiring a live SSH server.
+- `duration.rs` owns human-readable duration/size parsing and shared validation.
+- `proxy.rs` owns listener schema and one-time proxy default resolution.
+- `ssh.rs` owns SSH endpoint, jump-host, reconnect, keepalive, health and transport tuning.
+- `paths.rs` owns environment and home-directory expansion for configured paths.
+- `mod.rs` is the public schema facade and strict top-level YAML entry point.
 
-### Source-file organization
+Protocol tests live under `src/tests/`, grouped by protocol and lifecycle. Tunnel tests
+are further grouped into `copy.rs`, `half_close.rs`, `tcp_lifecycle.rs` and the ignored
+standalone benchmark. Some small tests remain adjacent to implementation when they need
+private access to a local invariant; this is intentional, not an incomplete migration.
 
-Keep Rust files cohesive around one responsibility. Split a module when a clear responsibility, ownership, lifecycle or protocol boundary emerges and the split improves cohesion or makes the implementation easier to understand. Move substantial test suites into sibling test modules when that gives production code and tests a clearer organization. Do not split merely to meet a line-count target, and do not create one-file-per-function modules. Keep tightly coupled code together, preserve straightforward call paths, and update this architecture map when a meaningful boundary changes.
-
-On Unix, startup rejects SSH private-key files with any group/other permission bits before parsing or connecting; owner-readable `0400` and owner read/write `0600` are accepted. The setup wizard stages generated config in a unique `create_new` file with mode `0600`, syncs it, then renames it into place. Existing config files that are group/other-readable remain usable but produce a warning because they disclose SSH endpoint/account metadata. Windows relies on restrictive filesystem ACLs.
-
-Third-party GitHub Actions in `.github/workflows/` must be pinned to full immutable commit SHAs, with the human-readable release/tag retained in an inline comment. `scripts/check-workflow-action-pins.sh` enforces this in CI. Checkout steps must set `persist-credentials: false` unless a documented workflow operation genuinely needs Git credentials.
-
-Release archive SHA-256 sidecars are verified before upload by `scripts/verify_release_checksums.py`. After downloading a release, verify every archive with `python3 scripts/verify_release_checksums.py <download-directory>`; CI unit tests cover matching, modified, missing and orphaned sidecars. Native release jobs run the full startup/listener/health/protocol/graceful-stop smoke when the runner architecture matches the target; Linux musl cross-builds remain compile-only.
-
-Never log HTTP request/response headers, bodies, raw paths or query strings. In particular, `Proxy-Authorization` is hop-by-hop and must be stripped before forwarding; end-to-end `Authorization` and `Cookie` values may be forwarded but must not enter diagnostics. Do not include private-key file contents in parser/authentication errors. The OpenSSH integration suite uses canary values to guard these invariants.
+See [docs/TESTING.md](docs/TESTING.md) for the test layers, behavior coverage matrix,
+required lifecycle assertions and performance evidence rules. Keep these maps aligned
+with the actual tree; do not split modules just to meet a line-count target.
 
 ## Protocol regression requirements
 

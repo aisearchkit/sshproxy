@@ -38,51 +38,48 @@ Behavioral invariants in `AGENTS.md` remain mandatory throughout.
 - Preserve `Connector` as the protocol/SSH boundary and retain typed error mapping.
 - Split large modules only after behavior and ownership boundaries are made explicit.
 
-## Current progress
+## Current architecture and organization status — 2026-12-10
 
-- [x] Timeout contract: remove the no-op HTTP handshake timer, correct empty-body flush
-  tracking, rename request-send timing, and separate SSH readiness/open/total deadlines.
-- [x] Listener shutdown: HTTP and metrics connections observe shutdown and invoke Hyper
-  graceful shutdown; process tests keep the idle client open until the server exits.
-- [x] Module boundaries: SSH session/channel/pending-open code, HTTP body/forwarding,
-  metrics endpoint, CLI, log routing and pure UI rendering have dedicated modules; test
-  modules are separated from production source.
-- [x] HTTP forwarding ownership: validate/rewrite requests before opening SSH channels and
-  tie the upstream connection-driver lifetime to the streamed response body.
-- [x] SSH open cancellation: before local queue admission, timeout/disconnect cancels the
-  russh reservation and releases the slot; after enqueue, the destination stays suspended
-  until the detached task receives the late server answer or the Session dies.
-- [x] Runtime configuration: resolve proxy and SSH tuning defaults once before runtime
-  startup; listeners and the SSH connector consume complete, non-optional settings,
-  including SSH channel window and packet sizes.
-- [x] Bound DNS resolver work that can outlive a timed-out SSH connect attempt: dedicated
-  resolver threads retain their permits until libc lookup exits and cannot hold Tokio's
-  blocking pool or delay runtime shutdown.
-- [x] Enforce the total SSH setup deadline before returning a ready generation or
-  starting channel-open queue admission, including the fast path when a replacement races expiry.
-- [x] Make channel-open admission cancellation-safe: if a caller times out or disconnects
-  before russh reserves local Session-queue capacity, no SSH request is enqueued; after
-  enqueue, retain the bounded task to collect and close any late server response. Protect
-  the oneshot handoff too: if send succeeds but the receiver is dropped before claiming a
-  confirmed `russh::Channel`, its pending-result guard schedules channel close. A real
-  OpenSSH regression now delays the server-side TCP connect beyond the caller deadline,
-  then verifies the late confirmation is closed and the SSH Session stays healthy.
-- [x] Review cancellation/ownership for listener tasks, HTTP upstream drivers, tunnel
-  permits/guards, SSH open slots, poison probes, late channel results and channel close
-  futures; add a regression for a successful oneshot send followed by receiver drop.
-- [x] Review remaining large modules: split pure UI rendering into `ui/render.rs`; retain
-  `connect_log` (shared per-destination streak policy) and `config` (one strict YAML schema
-  with a single runtime-resolution boundary) as cohesive modules rather than splitting by
-  line count alone.
-- [x] Re-run the complete real-OpenSSH (including delayed late channel-open response),
-  systemd, Prometheus, signal/shutdown, TLS/netem, low-FD, restart/reconnect, 1024/2048
-  concurrency and short soak regression matrix.
+The implementation refactor is in the consolidation phase. The following structural
+work is now present in the source tree:
 
-## Remaining acceptance work
+- [x] SSH session, channel, pending-open, health and admission responsibilities have
+  dedicated child modules under `src/ssh_connector/`.
+- [x] HTTP forwarding/body progress, metrics HTTP serving and pure UI rendering have
+  dedicated submodules.
+- [x] Configuration is split into `config/duration.rs`, `config/proxy.rs`,
+  `config/ssh.rs` and `config/paths.rs`, behind the `crate::config` facade. Runtime
+  defaults remain resolved once before listeners start.
+- [x] Protocol tests are grouped under `src/tests/`; tunnel tests are split by copy
+  semantics, half-close behavior, real TCP lifecycle and benchmark purpose.
+- [x] Architecture and test strategy are documented separately in
+  `docs/ARCHITECTURE.md` and `docs/TESTING.md`.
+- [x] Existing typed timeout/error mapping, bounded pending-open ownership, late
+  channel cleanup, graceful drain and full-duplex half-close contracts are retained.
 
-1. Keep production-equivalent soak/SLO evidence separate; the local 10-second soak smoke and
-   loopback load tests do not establish production readiness.
+### Modules intentionally kept cohesive
 
-No release is considered complete until all applicable checks pass and the remaining
-production-only soak/SLO requirements are clearly recorded rather than inferred from
-loopback tests.
+`ssh_connector.rs` remains the coordination facade for Session selection and channel
+setup. `connect_log.rs` keeps per-destination failure streak policy with outcome
+formatting because they share one reporting state machine. `tunnel.rs` keeps directional
+copy and close-timeline recording together because the timeline describes the same I/O
+lifecycle. These are not pending line-count refactors. Revisit only when a separately
+owned lifecycle or independent contract appears.
+
+### Remaining engineering work
+
+The directory/test/documentation organization is now explicit, but this is not a claim
+that every possible code-quality or production-acceptance task is complete. Continue to
+use the coverage matrix and module ownership map when making changes. Production-only
+acceptance (representative endpoint/credentials, approved SLOs, multi-hour soak, dedicated
+disposable-VM rollback rehearsal and real notification routing) remains tracked in
+`PRODUCTION_READINESS.md`; loopback and development-Box evidence must not be promoted to
+production sign-off.
+
+## Release acceptance
+
+No release is considered Production Ready until all applicable CI checks pass and the
+production-only soak/SLO requirements in `PRODUCTION_READINESS.md` are verified in a
+representative environment. A release can be published for the maintainer's own use while
+those explicitly labelled production-only items remain open, but it must not be described
+as production-certified.
