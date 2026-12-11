@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaust a low-RLIMIT_NOFILE proxy accept loop, then prove it recovers."""
+"""Exercise a low-RLIMIT_NOFILE connection cap, then prove it recovers."""
 import argparse
 import socket
 import time
@@ -31,10 +31,10 @@ def probe(port: int, target_port: int) -> None:
             recv_exact(sock, 18)
         elif reply[3] == 3:
             recv_exact(sock, recv_exact(sock, 1)[0] + 2)
-        payload = b"recovered-after-EMFILE\x00\xff"
+        payload = b"recovered-after-low-FD-cap\x00\xff"
         sock.sendall(payload)
         if recv_exact(sock, len(payload)) != payload:
-            raise RuntimeError("echo payload mismatch after FD recovery")
+            raise RuntimeError("echo payload mismatch after low-FD capacity recovery")
 
 
 def main() -> None:
@@ -56,14 +56,14 @@ def main() -> None:
             failures.append(str(exc))
             sock.close()
     if len(sockets) < 40:
-        raise RuntimeError(f"only {len(sockets)} clients connected; expected backlog pressure")
+        raise RuntimeError(f"only {len(sockets)} clients connected; expected connection-cap pressure")
     print(f"opened {len(sockets)}/{args.connections} idle clients; connect errors={len(failures)}")
     time.sleep(0.5)
     for sock in sockets:
         sock.close()
     time.sleep(1.0)
     probe(args.proxy_port, args.target_port)
-    print("PASS: proxy accepted a new SOCKS5 tunnel and echoed payload after FD exhaustion")
+    print("PASS: proxy accepted a new SOCKS5 tunnel and echoed payload after descriptor-cap pressure")
 
 
 if __name__ == "__main__":

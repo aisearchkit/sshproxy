@@ -1,6 +1,7 @@
 use super::*;
 
 mod pending_channel_tests {
+  use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   use super::PendingChannel;
@@ -9,7 +10,7 @@ mod pending_channel_tests {
 
   struct FakeChannel;
 
-  fn cleanup_fake_channel(_: FakeChannel) {
+  fn cleanup_fake_channel(_: FakeChannel, _metrics: Arc<crate::metrics::Metrics>) {
     CLEANUPS.fetch_add(1, Ordering::SeqCst);
   }
 
@@ -18,8 +19,12 @@ mod pending_channel_tests {
     CLEANUPS.store(0, Ordering::SeqCst);
     let (tx, rx) = tokio::sync::oneshot::channel();
     assert!(
-      tx.send(PendingChannel::with_cleanup(FakeChannel, cleanup_fake_channel))
-        .is_ok()
+      tx.send(PendingChannel::with_cleanup(
+        FakeChannel,
+        crate::metrics::Metrics::new(),
+        cleanup_fake_channel
+      ))
+      .is_ok()
     );
 
     // The send succeeded, but the caller disconnected before polling the receiver.
@@ -30,8 +35,12 @@ mod pending_channel_tests {
     CLEANUPS.store(0, Ordering::SeqCst);
     let (tx, rx) = tokio::sync::oneshot::channel();
     assert!(
-      tx.send(PendingChannel::with_cleanup(FakeChannel, cleanup_fake_channel))
-        .is_ok()
+      tx.send(PendingChannel::with_cleanup(
+        FakeChannel,
+        crate::metrics::Metrics::new(),
+        cleanup_fake_channel
+      ))
+      .is_ok()
     );
     let pending = rx.await.expect("channel result should arrive");
     let _channel = pending.take();

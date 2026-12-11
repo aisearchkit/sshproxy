@@ -143,7 +143,9 @@ pub(super) fn deserialize_ssh_window_size<'de, D: Deserializer<'de>>(deserialize
 pub(super) fn deserialize_ssh_packet_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
   match Option::<ConfigBytes>::deserialize(deserializer)? {
     Some(value) if value.value < 32 * 1_024 => Err(D::Error::custom("Packet size <32K")),
-    Some(value) if value.value > 4 * 1_024 * 1_024 => Err(D::Error::custom("Packet size >4M")),
+    Some(value) if value.value > 65_535 => Err(D::Error::custom(
+      "Packet size >65535 (russh maximum_packet_size must fit in a TCP packet)",
+    )),
     Some(value) => Ok(Some(value.value as u32)),
     None => Ok(None),
   }

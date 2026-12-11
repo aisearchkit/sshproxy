@@ -256,3 +256,33 @@ fn tunnel_io_diagnostics_explain_an_error_after_upstream_eof() {
     Some("upstream had already finished sending; the subsequent client->upstream operation failed")
   );
 }
+
+#[test]
+#[ignore = "standalone release-mode ConnectReporter mutex contention benchmark"]
+fn benchmark_connect_reporter_lock_contention() {
+  const THREADS: usize = 8;
+  const ITERATIONS: usize = 250_000;
+  let tracker = std::sync::Arc::new(FailureTracker::new());
+  let destination = dst("benchmark.example");
+  let started = std::time::Instant::now();
+  std::thread::scope(|scope| {
+    for _ in 0..THREADS {
+      let tracker = tracker.clone();
+      let destination = destination.clone();
+      scope.spawn(move || {
+        for _ in 0..ITERATIONS {
+          let now = Instant::now();
+          let _ = tracker.failure(&destination, now, INTERVAL);
+        }
+      });
+    }
+  });
+  let elapsed = started.elapsed();
+  let operations = (THREADS * ITERATIONS) as f64;
+  eprintln!(
+    "ConnectReporter tracker benchmark: threads={THREADS} updates={} elapsed={elapsed:?} ns/update={:.1} Mupdates/s={:.2}",
+    operations as u64,
+    elapsed.as_nanos() as f64 / operations,
+    operations / elapsed.as_secs_f64() / 1_000_000.0,
+  );
+}

@@ -115,6 +115,7 @@ mod socks5_tests {
       Metrics::new(),
       Arc::new(ConnectReporter::new(Duration::ZERO)),
       shutdown_rx,
+      tokio_util::sync::CancellationToken::new(),
     ));
     (addr, shutdown_tx, server)
   }
@@ -237,6 +238,7 @@ mod socks5_tests {
       Metrics::new(),
       Arc::new(ConnectReporter::new(Duration::ZERO)),
       shutdown_rx,
+      tokio_util::sync::CancellationToken::new(),
     ));
 
     let mut client = TcpStream::connect(addr).await.unwrap();
@@ -257,5 +259,69 @@ mod socks5_tests {
       .await
       .expect("SOCKS5 server should shut down")
       .unwrap();
+  }
+
+  #[tokio::test]
+  async fn forced_shutdown_cancels_idle_connect_tunnel_and_releases_accounting() {
+    let (proxy_stream, _upstream_peer) = tokio::io::duplex(1024);
+    let connector = Arc::new(DuplexConnector {
+      stream: Mutex::new(Some(proxy_stream)),
+    });
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let metrics = Metrics::new();
+    let permits = Arc::new(Semaphore::new(1));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let force_cancel = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(serve_requests(
+      listener,
+      Config {
+        connect_timeouts: ConnectTimeouts {
+          session_ready: Duration::from_secs(1),
+          channel_open: Duration::from_secs(1),
+          total: Duration::from_secs(3),
+        },
+        negotiation_timeout: Duration::from_secs(2),
+        buffer_size: 1024,
+        connection_limit: permits.clone(),
+      },
+      connector,
+      metrics.clone(),
+      Arc::new(ConnectReporter::new(Duration::ZERO)),
+      shutdown_rx,
+      force_cancel.clone(),
+    ));
+
+    let client = socks5_connect(addr).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+      while metrics.snapshot().socks5.active != 1 {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .expect("SOCKS5 CONNECT must be accounted as active");
+
+    shutdown_tx.send(true).unwrap();
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), async {
+        while metrics.snapshot().socks5.active != 0 {
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .is_err(),
+      "idle SOCKS5 tunnel should remain during graceful drain"
+    );
+
+    let started = tokio::time::Instant::now();
+    force_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), server)
+      .await
+      .expect("forced shutdown must cancel SOCKS5 tunnel")
+      .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(metrics.snapshot().socks5.active, 0);
+    assert_eq!(permits.available_permits(), 1, "SOCKS5 permit must be released");
+    drop(client);
   }
 }

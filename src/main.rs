@@ -58,6 +58,9 @@ async fn main() -> ExitCode {
 }
 
 const MAX_TUNNEL_BUFFER_BUDGET: usize = 512 * 1024 * 1024;
+const SSH_CHANNEL_STATE_BUDGET: usize = 32 * 1024;
+const JUMP_CHANNEL_WINDOW_BUDGET: usize = 8 * 1024 * 1024;
+const RESERVED_FILE_DESCRIPTORS: usize = 32;
 
 /// SSH private keys must not be readable or writable by group/other users.
 /// Match OpenSSH's strict private-key permission policy on Unix. Other platforms
@@ -105,12 +108,45 @@ fn config_permissions_warning(_path: &std::path::Path) -> Option<String> {
   None
 }
 
-/// Checks the worst-case pair of per-direction copy buffers for every accepted client.
+/// Reserves descriptors for SSH, listeners, metrics, logs and runtime internals.
+fn connection_capacity_from_nofile(soft_limit: usize) -> usize {
+  soft_limit.saturating_sub(RESERVED_FILE_DESCRIPTORS)
+}
+
+/// Reads the process soft RLIMIT_NOFILE on Linux without spawning a shell.
+/// Other platforms retain OS-level EMFILE recovery rather than guessing a limit.
+#[cfg(target_os = "linux")]
+fn available_connection_descriptors() -> Option<usize> {
+  let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+  let line = limits.lines().find(|line| line.starts_with("Max open files"))?;
+  let soft = line.split_whitespace().nth(3)?;
+  Some(connection_capacity_from_nofile(soft.parse::<usize>().ok()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn available_connection_descriptors() -> Option<usize> {
+  None
+}
+
+/// Checks copy buffers, the per-channel SSH receive window, channel/task state,
+/// and the single shared Jump Host transport window against the memory budget.
 /// Overflow is rejected rather than wrapping into an apparently safe budget.
-fn buffer_budget_within_limit(max_connections: usize, buffer_size: usize) -> bool {
-  max_connections
-    .checked_mul(buffer_size)
-    .and_then(|bytes| bytes.checked_mul(2))
+fn buffer_budget_within_limit(
+  max_connections: usize,
+  buffer_size: usize,
+  ssh_window_size: u32,
+  jump_window_size: u32,
+) -> bool {
+  // The SSH receive window bounds payload the peer may have in flight per
+  // direct-tcpip channel. Add both application copy buffers and a conservative
+  // allowance for channel/task/queue state. The Jump Host transport uses one
+  // outer channel shared by all proxied channels, so account for it once.
+  buffer_size
+    .checked_mul(2)
+    .and_then(|bytes| bytes.checked_add(ssh_window_size as usize))
+    .and_then(|bytes| bytes.checked_add(SSH_CHANNEL_STATE_BUDGET))
+    .and_then(|per_connection| max_connections.checked_mul(per_connection))
+    .and_then(|bytes| bytes.checked_add(jump_window_size as usize))
     .is_some_and(|bytes| bytes <= MAX_TUNNEL_BUFFER_BUDGET)
 }
 
@@ -129,9 +165,14 @@ impl ShutdownCause {
   }
 }
 
-/// Shared drain sequence for both a handled shutdown signal and an unexpected
-/// listener exit. The caller owns the process-wide deadline and hard-exit policy.
-async fn drain_runtime(connector: &ssh_connector::Connector, servers: &mut JoinSet<()>, cause: ShutdownCause) {
+/// Shared graceful drain sequence for both a handled shutdown signal and an
+/// unexpected listener exit. The caller owns the graceful and forced-cleanup deadlines.
+async fn drain_runtime(
+  connector: &ssh_connector::Connector,
+  metrics: &metrics::Metrics,
+  servers: &mut JoinSet<()>,
+  cause: ShutdownCause,
+) {
   // This barrier ensures every channel-open/reconnect operation admitted before
   // shutdown has finished before the proxy listeners and established tunnels drain.
   connector.wait_for_tunnel_setups().await;
@@ -141,6 +182,18 @@ async fn drain_runtime(connector: &ssh_connector::Connector, servers: &mut JoinS
     }
   }
   connector.shutdown().await;
+  let snapshot = metrics.snapshot();
+  log::info!(
+    "Shutdown resource accounting: http_active={} socks5_active={} ssh_channel_open_in_flight={} ssh_channel_close_in_flight={} ssh_channel_close_completed={} ssh_channel_close_errors={} ssh_channel_close_timeouts={} ssh_session_up={}",
+    snapshot.http.active,
+    snapshot.socks5.active,
+    snapshot.ssh_channel_open_in_flight,
+    snapshot.ssh_channel_close_in_flight,
+    snapshot.ssh_channel_close_completed,
+    snapshot.ssh_channel_close_errors,
+    snapshot.ssh_channel_close_timeouts,
+    snapshot.ssh_up,
+  );
 }
 
 async fn main_with_result() -> Result<(), ExitCode> {
@@ -161,9 +214,26 @@ async fn main_with_result() -> Result<(), ExitCode> {
   let allow_unauthenticated_remote = proxy_config.allow_unauthenticated_remote;
   let connect_timeouts = proxy_config.connect_timeouts;
   let buffer_size = proxy_config.buffer_size;
-  let max_connections = proxy_config.max_connections;
-  if !buffer_budget_within_limit(max_connections, buffer_size) {
-    eprintln!("proxy.max_connections × proxy.buffer_size × 2 exceeds the 512 MiB buffer budget");
+  let configured_max_connections = proxy_config.max_connections;
+  let max_connections = match available_connection_descriptors() {
+    Some(0) => {
+      eprintln!(
+        "RLIMIT_NOFILE leaves no descriptors for proxy connections after reserving {RESERVED_FILE_DESCRIPTORS}"
+      );
+      return Err(ExitCode::from(3));
+    }
+    Some(available) if available < configured_max_connections => {
+      eprintln!(
+        "Warning: proxy.max_connections={configured_max_connections} exceeds RLIMIT_NOFILE capacity; reserving {RESERVED_FILE_DESCRIPTORS} descriptors and capping active connections at {available}"
+      );
+      available
+    }
+    _ => configured_max_connections,
+  };
+  let ssh_window_size = config.ssh.window_size.unwrap_or(config::DEFAULT_SSH_WINDOW_SIZE);
+  let jump_window_size = ssh_window_size.saturating_mul(4).max(JUMP_CHANNEL_WINDOW_BUDGET as u32);
+  if !buffer_budget_within_limit(max_connections, buffer_size, ssh_window_size, jump_window_size) {
+    eprintln!("proxy connection, copy-buffer, SSH receive-window and channel-state budget exceeds 512 MiB");
     return Err(ExitCode::from(3));
   }
   let connection_limit = Arc::new(Semaphore::new(max_connections));
@@ -466,6 +536,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
   };
   let connector = Arc::new(ssh_connector::Connector::new(ssh_config).await);
   let (shutdown_tx, shutdown_rx) = watch::channel(false);
+  let force_cancel = tokio_util::sync::CancellationToken::new();
   let mut servers = JoinSet::new();
   if let Some(listener) = http_listener {
     let listener_config = proxy_config.http.expect("HTTP listener config must exist");
@@ -484,6 +555,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
       metrics.clone(),
       reporter.clone(),
       shutdown_rx.clone(),
+      force_cancel.clone(),
     ));
   }
   if let Some(listener) = socks5_listener {
@@ -501,6 +573,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
       metrics.clone(),
       reporter.clone(),
       shutdown_rx.clone(),
+      force_cancel.clone(),
     ));
   }
   if let Some(listener) = metrics_listener {
@@ -515,12 +588,23 @@ async fn main_with_result() -> Result<(), ExitCode> {
       let _ = shutdown_tx.send(true);
       let drained = tokio::time::timeout(
         Duration::from_secs(30),
-        drain_runtime(&connector, &mut servers, ShutdownCause::Signal),
+        drain_runtime(&connector, &metrics, &mut servers, ShutdownCause::Signal),
       )
       .await;
       if drained.is_err() {
         report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
-        log::warn!("Graceful shutdown deadline exceeded; aborting remaining connections and exiting process");
+        log::warn!("Graceful drain deadline exceeded; cancelling remaining HTTP/SOCKS5 connections");
+        force_cancel.cancel();
+        let forced = tokio::time::timeout(
+          Duration::from_secs(5),
+          drain_runtime(&connector, &metrics, &mut servers, ShutdownCause::Signal),
+        ).await;
+        if forced.is_ok() {
+          report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
+          drop(_ui_guard);
+          return Err(ExitCode::from(code));
+        }
+        log::warn!("Forced connection cleanup did not finish within 5s; exiting process");
         // Some detached russh/Tokio tasks may not finish cooperatively when their
         // transport is wedged. Waiting for cancellation or runtime destruction
         // here would turn the 30-second deadline into an unbounded best-effort
@@ -546,12 +630,23 @@ async fn main_with_result() -> Result<(), ExitCode> {
       // from their TaskTracker and bypass the process-wide drain deadline.
       let drained = tokio::time::timeout(
         Duration::from_secs(30),
-        drain_runtime(&connector, &mut servers, ShutdownCause::ListenerExit),
+        drain_runtime(&connector, &metrics, &mut servers, ShutdownCause::ListenerExit),
       )
       .await;
       if drained.is_err() {
         report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
-        log::warn!("Shutdown after an unexpected listener exit exceeded the 30s deadline; aborting and exiting process");
+        log::warn!("Shutdown after an unexpected listener exit exceeded 30s; cancelling remaining connections");
+        force_cancel.cancel();
+        let forced = tokio::time::timeout(
+          Duration::from_secs(5),
+          drain_runtime(&connector, &metrics, &mut servers, ShutdownCause::ListenerExit),
+        ).await;
+        if forced.is_ok() {
+          report_dropped_log_lines(log_drop_counter.as_ref(), ui.as_ref());
+          drop(_ui_guard);
+          return Err(ExitCode::from(5));
+        }
+        log::warn!("Forced connection cleanup did not finish within 5s; exiting process");
         drop(_ui_guard);
         std::process::exit(5);
       }

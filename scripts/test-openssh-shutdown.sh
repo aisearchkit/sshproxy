@@ -14,6 +14,7 @@ proxy_pid=""
 sshd_pid=""
 sshd_launcher=""
 echo_pid=""
+echo_active_file=""
 ssh_user="sshproxy-shutdown-$$"
 root_cmd() { if [[ "$EUID" -eq 0 ]]; then "$@"; else sudo -n "$@"; fi; }
 cleanup() {
@@ -45,6 +46,7 @@ ssh_port="$(free_port)"
 echo_port="$(free_port)"
 http_port="$(free_port)"
 socks_port="$(free_port)"
+metrics_port="$(free_port)"
 cat >"$work/sshd.conf" <<CONFIG
 Port ${ssh_port}
 ListenAddress 127.0.0.1
@@ -79,16 +81,27 @@ PY
 done
 [[ -n "$sshd_pid" ]] || { cat "$work/sshd.log" >&2; echo "sshd did not start" >&2; exit 1; }
 
-python3 - "$echo_port" <<'PY' >"$work/echo.log" 2>&1 &
+echo_active_file="$work/echo-active"
+python3 - "$echo_port" "$echo_active_file" <<'PY' >"$work/echo.log" 2>&1 &
 import asyncio,sys
+active=0
+state=sys.argv[2]
+def publish():
+    tmp=state+'.tmp'
+    with open(tmp,'w',encoding='ascii') as f: f.write(str(active)+'\n')
+    import os; os.replace(tmp,state)
 async def handle(reader,writer):
+    global active
+    active += 1; publish()
     try:
         while data := await reader.read(65536): writer.write(data); await writer.drain()
     finally:
         writer.close()
         try: await writer.wait_closed()
         except OSError: pass
+        active -= 1; publish()
 async def main():
+    publish()
     server=await asyncio.start_server(handle,'127.0.0.1',int(sys.argv[1]),backlog=256)
     async with server: await server.serve_forever()
 asyncio.run(main())
@@ -114,6 +127,8 @@ proxy:
   socks5:
     listen: 127.0.0.1:${socks_port}
   max_connections: 64
+metrics:
+  listen: 127.0.0.1:${metrics_port}
 ssh:
   user: ${ssh_user}
   identity_file: ${work}/client_key
@@ -145,7 +160,8 @@ start_proxy() {
 start_proxy drain
 python3 "$repo_root/scripts/soak-socks5.py" \
   --proxy-port "$socks_port" --target-host 127.0.0.1 --target-port "$echo_port" \
-  --duration-seconds 10 --concurrency 16 --payload-bytes 4096 --pid "$proxy_pid" \
+  --duration-seconds 10 --concurrency 16 --payload-bytes 1048576 --pid "$proxy_pid" \
+  --backpressure-hold-seconds 2 --backpressure-interval-seconds 1 --rss-limit-mib 256 \
   --report-json "$work/soak-smoke.json"
 python3 "$repo_root/scripts/test-shutdown-tunnels.py" \
   --http-port "$http_port" --socks-port "$socks_port" --target-port "$echo_port" \
@@ -182,6 +198,8 @@ proxy:
   socks5:
     listen: 127.0.0.1:${socks_port}
   max_connections: 64
+metrics:
+  listen: 127.0.0.1:${metrics_port}
 ssh:
   user: ${ssh_user}
   identity_file: ${work}/client_key
@@ -230,6 +248,25 @@ python3 "$repo_root/scripts/test-shutdown-tunnels.py" \
 client_pid=$!
 for _ in $(seq 1 200); do [[ -s "$work/force-ready" ]] && break; kill -0 "$client_pid" 2>/dev/null || { cat "$work/force-client.log" >&2; exit 1; }; sleep .05; done
 [[ -s "$work/force-ready" ]] || { cat "$work/force-client.log" >&2; exit 1; }
+python3 - "$metrics_port" "$echo_active_file" <<'PYMETRICS'
+import socket,sys,time,urllib.request
+port=int(sys.argv[1]); active_file=sys.argv[2]
+for _ in range(100):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/metrics',timeout=1) as r: body=r.read().decode()
+        break
+    except Exception: time.sleep(.05)
+else: raise SystemExit('metrics endpoint did not respond')
+for metric in ('sshproxy_http_active_connections 1','sshproxy_socks5_active_connections 1'):
+    if metric not in body: raise SystemExit(f'expected active tunnel gauge {metric!r}; metrics:\n{body}')
+for _ in range(100):
+    try: active=int(open(active_file,encoding='ascii').read().strip())
+    except (OSError,ValueError): active=-1
+    if active == 2: break
+    time.sleep(.05)
+if active != 2: raise SystemExit(f'expected two real sshd direct-tcpip target sockets, got {active}')
+print('PASS: process metrics and sshd target confirm two live HTTP/SOCKS5 tunnels')
+PYMETRICS
 started_ms="$(date +%s%3N)"
 kill -TERM "$proxy_pid"
 exited=0
@@ -245,9 +282,24 @@ proxy_pid=""
 if ! wait "$client_pid"; then cat "$work/force-client.log" >&2; echo "forced-shutdown client failed" >&2; exit 1; fi
 [[ "$status" -eq 0 ]] || { cat "$work/force.log" >&2; echo "forced SIGTERM exit=${status}, expected 0" >&2; exit 1; }
 (( elapsed_ms >= 29000 && elapsed_ms <= 36000 )) || { echo "forced shutdown elapsed ${elapsed_ms}ms, expected 29000..36000ms" >&2; exit 1; }
-grep -q 'Graceful shutdown deadline exceeded; aborting remaining connections' "$work/force.log" || { cat "$work/force.log" >&2; echo "30-second force-abort log missing" >&2; exit 1; }
+grep -q 'Graceful drain deadline exceeded; cancelling remaining HTTP/SOCKS5 connections' "$work/force.log" || { cat "$work/force.log" >&2; echo "30-second forced-cancellation transition missing" >&2; exit 1; }
+grep -Eq 'Shutdown resource accounting: http_active=0 socks5_active=0 ssh_channel_open_in_flight=0 ssh_channel_close_in_flight=0 ssh_channel_close_completed=[1-9][0-9]* ssh_channel_close_errors=0 ssh_channel_close_timeouts=0 ssh_session_up=false' "$work/force.log" || { cat "$work/force.log" >&2; echo "shutdown resource counters did not reach zero before exit" >&2; exit 1; }
+grep -q 'SSH session #1 disconnect callback completed' "$work/force.log" || { cat "$work/force.log" >&2; echo "russh SSH disconnect callback did not complete" >&2; exit 1; }
+if grep -q 'Forced connection cleanup did not finish' "$work/force.log"; then cat "$work/force.log" >&2; echo "forced cleanup fell back to process::exit" >&2; exit 1; fi
+python3 - "$echo_active_file" <<'PYACTIVE'
+import sys,time
+path=sys.argv[1]
+for _ in range(100):
+    try: active=int(open(path,encoding='ascii').read().strip())
+    except (OSError,ValueError): active=-1
+    if active == 0: break
+    time.sleep(.05)
+if active != 0: raise SystemExit(f'sshd direct-tcpip target sockets remain open after proxy exit: {active}')
+print('PASS: both sshd-side TCP forwarding sockets closed')
+PYACTIVE
+grep -q 'Received disconnect from .*sshproxy shutting down' "$work/sshd.log" || { cat "$work/sshd.log" >&2; echo "OpenSSH server did not observe the client's SSH disconnect" >&2; exit 1; }
 grep -q 'forced shutdown closed 2 active tunnels' "$work/force-client.log" || { cat "$work/force-client.log" >&2; exit 1; }
-echo "PASS: 30-second SIGTERM deadline aborted both active tunnels after ${elapsed_ms}ms"
+echo "PASS: after ${elapsed_ms}ms, both tunnels closed, all counters reached zero, russh callback completed, and sshd received SSH disconnect"
 
 # A connector that is in its reconnect/backoff loop must also stop promptly; it must
 # not continue retrying after the listeners have shut down.

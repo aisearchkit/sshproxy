@@ -53,6 +53,7 @@ pub struct ChannelConn {
   /// Where to account the payload bytes passing through (sent / received).
   metrics: Option<Arc<crate::metrics::Metrics>>,
   peer_eof: Arc<AtomicU8>,
+  close_started: bool,
 }
 
 impl ChannelConn {
@@ -88,6 +89,7 @@ impl ChannelConn {
       writer,
       metrics,
       peer_eof,
+      close_started: false,
     }
   }
 
@@ -131,12 +133,15 @@ impl ChannelConn {
 
 impl Drop for ChannelConn {
   fn drop(&mut self) {
-    if let Some(closer) = self.closer.take()
-      && let Ok(runtime) = tokio::runtime::Handle::try_current()
-    {
-      runtime.spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(3), closer).await;
-      });
+    if let Some(closer) = self.closer.take() {
+      if let Some(metrics) = self.metrics.take() {
+        let already_started = self.close_started;
+        metrics.spawn_channel_close(async move { closer.await.map_err(|_| ()) }, already_started);
+      } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+          let _ = tokio::time::timeout(Duration::from_secs(3), closer).await;
+        });
+      }
     }
   }
 }
@@ -152,8 +157,19 @@ impl AsyncClose for ChannelConn {
 
   fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let conn = self.deref_mut();
+    if !conn.close_started {
+      conn.close_started = true;
+      if let Some(metrics) = &conn.metrics {
+        metrics.record_channel_close_started();
+      }
+    }
     if conn.already_invalidated() {
       conn.closer = Option::None;
+      if let Some(metrics) = &conn.metrics {
+        // The session is already gone, so there is no SSH close handshake to
+        // acknowledge. Record the local cleanup as an unsuccessful handshake.
+        metrics.record_channel_close_finished(Err(()));
+      }
       return Poll::Ready(Result::Ok(()));
     }
     let result = if let Some(closer) = &mut conn.closer {
@@ -162,6 +178,9 @@ impl AsyncClose for ChannelConn {
       return Poll::Ready(Ok(()));
     };
     conn.closer = Option::None;
+    if let Some(metrics) = &conn.metrics {
+      metrics.record_channel_close_finished(result.as_ref().map(|_| ()).map_err(|_| ()));
+    }
     Poll::Ready(result.map_err(io::Error::other))
   }
 }
@@ -173,7 +192,6 @@ impl AsyncRead for ChannelConn {
     buf: &mut tokio::io::ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let conn = self.deref_mut();
-    conn.check_invalidated()?;
     let before = buf.filled().len();
     match conn.reader.with_reader_mut(|reader| reader.as_mut().poll_read(cx, buf)) {
       Poll::Pending => {
@@ -283,8 +301,8 @@ mod integration_tests {
     }
   }
 
-  async fn mock_ssh_channel() -> (
-    ChannelConn,
+  async fn mock_ssh_channel_parts() -> (
+    russh::Channel<russh::client::Msg>,
     Channel<server::Msg>,
     watch::Sender<SessionState>,
     tokio::task::JoinHandle<()>,
@@ -331,9 +349,52 @@ mod integration_tests {
       .await
       .unwrap()
       .unwrap();
-    let (invalidated_tx, invalidated_rx) = watch::channel(SessionState::Alive);
-    let connection = ChannelConn::new(invalidated_rx, channel, None);
+    let (invalidated_tx, _) = watch::channel(SessionState::Alive);
+    (channel, server_channel, invalidated_tx, server_task)
+  }
+
+  async fn mock_ssh_channel() -> (
+    ChannelConn,
+    Channel<server::Msg>,
+    watch::Sender<SessionState>,
+    tokio::task::JoinHandle<()>,
+  ) {
+    let (channel, server_channel, invalidated_tx, server_task) = mock_ssh_channel_parts().await;
+    let connection = ChannelConn::new(invalidated_tx.subscribe(), channel, None);
     (connection, server_channel, invalidated_tx, server_task)
+  }
+
+  #[tokio::test]
+  #[ignore = "standalone release-mode real-russh ChannelConn allocation benchmark"]
+  async fn benchmark_channel_connection_allocation() {
+    const CHANNELS: usize = 24;
+    let mut raw = Vec::with_capacity(CHANNELS);
+    let mut server_tasks = Vec::with_capacity(CHANNELS);
+    let mut invalidation = Vec::with_capacity(CHANNELS);
+    for _ in 0..CHANNELS {
+      let (channel, server_channel, invalidated_tx, server_task) = mock_ssh_channel_parts().await;
+      raw.push(channel);
+      invalidation.push(invalidated_tx);
+      drop(server_channel);
+      server_tasks.push(server_task);
+    }
+    let metrics = crate::metrics::Metrics::new();
+    let started = std::time::Instant::now();
+    let connections: Vec<_> = raw
+      .into_iter()
+      .zip(invalidation.iter())
+      .map(|(channel, invalidated)| ChannelConn::new(invalidated.subscribe(), channel, Some(metrics.clone())))
+      .collect();
+    let elapsed = started.elapsed();
+    eprintln!(
+      "ChannelConn allocation benchmark: channels={CHANNELS} elapsed={elapsed:?} ns/channel={:.1}",
+      elapsed.as_nanos() as f64 / CHANNELS as f64,
+    );
+    drop(connections);
+    assert!(metrics.wait_for_channel_closes().await);
+    for task in server_tasks {
+      task.abort();
+    }
   }
 
   #[tokio::test]
@@ -386,6 +447,30 @@ mod integration_tests {
       .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 
+    server_task.abort();
+  }
+
+  #[tokio::test]
+  async fn session_invalidation_drains_already_received_channel_data_first() {
+    let (mut connection, server_channel, invalidated_tx, server_task) = mock_ssh_channel().await;
+    let mut remote = server_channel.into_stream();
+    remote.write_all(b"queued-before-invalidation").await.unwrap();
+    remote.flush().await.unwrap();
+    // Let the server session flush SSH_MSG_CHANNEL_DATA over the loopback transport
+    // and the client session enqueue it in ChannelReadHalf.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    invalidated_tx.send(SessionState::Dead).unwrap();
+
+    let mut payload = vec![0; b"queued-before-invalidation".len()];
+    tokio::time::timeout(Duration::from_secs(5), connection.read_exact(&mut payload))
+      .await
+      .expect("already received SSH channel data must be drained before invalidation")
+      .unwrap();
+    assert_eq!(payload, b"queued-before-invalidation");
+
+    let mut next = [0_u8; 1];
+    let error = connection.read(&mut next).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     server_task.abort();
   }
 

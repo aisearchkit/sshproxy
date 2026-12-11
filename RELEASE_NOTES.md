@@ -1,34 +1,32 @@
-# sshproxy 0.0.18 — SSH open retry recovery and tunnel close timelines
+# sshproxy 0.0.19 — SSH channel cleanup, bounded capacity and backpressure safety
 
-sshproxy 0.0.18 improves recovery when a browser retries a destination while an earlier SSH channel-open is still unanswered, and adds elapsed close-timeline diagnostics for tunnel EOF and I/O failures.
+sshproxy 0.0.19 strengthens resource admission and shutdown correctness for high-concurrency SSH tunnels. It accounts for SSH receive-window memory, respects the Linux file-descriptor limit, tracks channel cleanup before disconnect, and preserves bytes already queued when a Session is invalidated.
 
-## Repository structure and maintainability
+## Capacity and resource admission
 
-- Split configuration parsing and schema into focused modules behind the existing `config` facade; no YAML keys or runtime defaults were intentionally changed.
-- Organize tunnel tests by copy semantics, half-close behavior, real TCP lifecycle and benchmark purpose.
-- Add architecture/ownership and test-strategy documentation, and synchronize the development and production-readiness guides.
+- Include per-tunnel SSH channel receive-window memory and channel/task state in the admission estimate, and account for the shared Jump Host channel window once.
+- Set the default SSH channel window to 128 KiB so 1024 default-sized tunnels fit the 512 MiB admission budget. Custom windows reduce admitted capacity or fail validation when the configured budget cannot accommodate them.
+- Cap accepted connections using Linux soft `RLIMIT_NOFILE` minus a 32-FD reserve; verify recovery when descriptors are released.
+- Reject `max_packet_size` values above the russh transport limit.
 
-## Browser retry recovery
+## SSH lifecycle correctness
 
-- A locally timed-out but still-pending channel-open no longer causes an immediate `Suspended` failure for a subsequent request to the same destination.
-- The subsequent request waits for the earlier open to receive a response or for its Session slot to be released, then submits its own channel-open.
-- The implementation preserves the no-overlapping-open protection and bounds waiting by the channel-open timeout and total setup deadline.
-- Regression tests cover late server answers, Session teardown and deadline expiry.
-- Refresh the lockfile to compatible, non-yanked `ecdsa`, `serde` and `pin-project-lite` releases; dependency audit passes without expanding the reviewed-warning allowlist.
+- Track asynchronous channel-close work and bound cleanup time. Export close in-flight, completed, error and timeout metrics, and wait for tracked closes before SSH disconnect during shutdown.
+- Drain already-queued russh channel bytes before returning Session invalidation to the reader.
+- Add real russh coverage for queued data followed by invalidation, and assert that process shutdown completes channel cleanup before disconnect.
 
-## Tunnel close timelines
+## Backpressure and dependency audit
 
-- Record when client/upstream EOF is observed and propagated, and when the first tunnel I/O error occurs.
-- Add these timings to connection close and I/O diagnostics, helping distinguish orderly half-close from a later reset.
-- Extend real TCP FIN/RST coverage for ordering, classification and cleanup.
+- Add deliberate non-reading-client backpressure/recovery phases and optional sampled RSS limits to the SOCKS5 soak harness.
+- Update `p521` to 0.14.1. The dependency audit passes; the remaining `chrono` notice is limited to wasm32 and absent from native release target graphs.
+- Add isolated release-mode performance baselines for global byte counters, destination tracking lock operations and real russh channel-adapter construction. No hot-path redesign was applied without a repeatable before/after gain.
 
 ## Validation
 
-- 187 application tests passed; 1 test ignored.
-- Formatting, Clippy with warnings denied, all-target/all-feature tests and vendored russh channel lifecycle regressions passed.
-- Release checksum tooling tests passed (4/4); transactional deployment/rollback tests passed (11/11); local Markdown links, workflow action pins and harness syntax checks passed.
-- Real OpenSSH integration passed, including delayed channel-open, panic supervision, FD exhaustion recovery, TLS FIN/RST, channel-open load probes and 1024/2048 concurrent tunnels.
-- OpenSSH shutdown/soak, signal drain, real systemd lifecycle and Prometheus/Alertmanager webhook delivery tests passed.
-- GitHub CI and the five-target native platform smoke matrix passed for the release-candidate commit. The optimized Linux release binary smoke also passed. Actual browser + SSH server + aTrustVPN runtime verification remains outstanding. Remote destination refusals and upstream EOFs are separate failure modes and are not claimed as fixed by this change.
+- All-target/all-feature application suite: **194 passed, 0 failed, 4 ignored**.
+- Formatting, all-feature Clippy with warnings denied, dependency audit, locked build, release checksum tests, deployment transaction tests, Python/Bash syntax checks and `git diff --check` passed.
+- Real OpenSSH integration passed: 1024/1024 and 2048/2048 tunnels, low-FD admission/recovery, direct and Jump Host recovery, TLS FIN/RST and 30/30 channel-open probes in each bulk/backpressure phase. Peak sampled RSS was 47.2 MiB and 116.6 MiB for the 1024- and 2048-tunnel profiles; these are local harness observations, not production capacity guarantees.
+- Real OpenSSH shutdown passed with 16 active tunnels, 276 bidirectional round trips, 48 deliberate 1 MiB backpressure/recovery cycles and zero failures. Throughput was 54.58 MiB/s, sampled peak RSS 24.5 MiB, and tracked channel-close and Session accounting completed before SSH disconnect.
+- The short backpressure smoke does not replace a production-equivalent 6/24-hour soak. Production acceptance remains open; no production endpoint, credentials or operator-approved SLO were exercised.
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.17...v0.0.18
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.18...v0.0.19

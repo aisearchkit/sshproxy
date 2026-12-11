@@ -271,6 +271,9 @@ pub(in crate::ssh_connector) async fn connector_loop(
               Err(_) => log::debug!("Jump Host session for SSH session #{session_nr} did not complete its disconnect callback"),
             }
           }
+          // Intentional shutdown is still a completed session loss for resource
+          // accounting and readiness. Keep this in sync with the unexpected-loss path.
+          config.metrics.record_ssh_lost();
           current.store(None);
           let _ = generation.invalidated_tx.send(SessionState::Stopping);
           changed.notify_waiters();

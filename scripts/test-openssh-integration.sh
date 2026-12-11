@@ -143,12 +143,13 @@ write_config() {
 proxy:
   socks5:
     listen: 127.0.0.1:${socks_port}
-  max_connections: 4096
+  max_connections: 2048
 ssh:
   user: ${user}
   identity_file: ${key}
   server: 127.0.0.1:${port}
   server_public_key_file: ${pin}
+  window_size: 128K
   backoff:
     min_delay: 200ms
     max_delay: 1s
@@ -518,8 +519,9 @@ RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$log" 2>&1 
 wait_log "$log" 'Established SSH session #1' 'direct SSH session after late-open regression'
 probe_socks
 
-# Constrain only this proxy process to 64 descriptors. Keep idle clients open until
-# accept(2) reaches EMFILE, then close them and prove the accept loop recovers.
+# Constrain only this proxy process to 64 descriptors. Startup must cap active
+# proxy connections to the safe descriptor budget (32 after the 32-FD reserve),
+# then accept new tunnels after the idle clients are released.
 normal_socks_port="$socks_port"
 normal_proxy_pid="$proxy_pid"
 socks_port="$(free_port)"
@@ -531,17 +533,21 @@ wait_log "$low_fd_log" 'Established SSH session #1' 'low-FD SSH session'
 low_fd_limit="$(awk '/Max open files/ {print $4}' "/proc/${proxy_pid}/limits")"
 [[ "$low_fd_limit" == 64 ]] || { echo "expected soft RLIMIT_NOFILE=64, got ${low_fd_limit}" >&2; exit 1; }
 python3 "$repo_root/scripts/test-low-fd-recovery.py" --proxy-port "$socks_port" --target-port "$echo_port"
-emfile_count="$(grep -Eic 'Too many open files|os error 24' "$low_fd_log" || true)"
-if (( emfile_count < 1 || emfile_count > 20 )); then
+grep -q 'capping active connections at 32' "$low_fd_log" || {
   cat "$low_fd_log" >&2
-  echo "expected 1..20 backoff-limited EMFILE accept errors, observed ${emfile_count}" >&2
+  echo "low-FD startup did not apply the expected 32-connection safe capacity" >&2
+  exit 1
+}
+if grep -Eq 'Too many open files|os error 24' "$low_fd_log"; then
+  cat "$low_fd_log" >&2
+  echo "safe descriptor cap should prevent EMFILE in this test" >&2
   exit 1
 fi
 kill -TERM "$proxy_pid"
 wait "$proxy_pid" 2>/dev/null || true
 proxy_pid="$normal_proxy_pid"
 socks_port="$normal_socks_port"
-echo "PASS: RLIMIT_NOFILE=64 caused controlled EMFILE and recovered after descriptors were released"
+echo "PASS: RLIMIT_NOFILE=64 capped active connections at 32 and recovered after idle descriptors were released"
 
 # Real TLS application data over SOCKS5 -> SSH -> TCP. This distinguishes a
 # correct TLS close_notify from an abrupt TCP FIN/RST and verifies byte-for-byte
@@ -567,8 +573,17 @@ fi
 # direct-tcpip channels continuously transfer data. The dedicated harness includes
 # a single bulk channel, multiple bulk channels, and a non-reading destination that
 # forces SSH channel/TCP backpressure before new channel-open probes are issued.
+# Use a dedicated small-capacity session with a larger SSH window for the
+# channel-open scheduling benchmark. The 2048-tunnel capacity run below uses the
+# lower-window profile so the configured receive-window budget remains bounded.
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+channel_config="$work/channel-open.yml"
+sed -e 's/max_connections: 2048/max_connections: 128/' -e 's/window_size: 128K/window_size: 2M/' "$config" >"$channel_config"
+channel_log="$work/channel-open.log"
+RUST_LOG=debug "$binary" -c "$channel_config" --no-ui --log-format systemd >"$channel_log" 2>&1 & proxy_pid=$!
+wait_log "$channel_log" 'Established SSH session #1' 'channel-open performance SSH session'
 channel_open_stall_port="$(free_port)"
-channel_open_log_start="$(($(wc -l < "$log") + 1))"
+channel_open_log_start="$(($(wc -l < "$channel_log") + 1))"
 if ! timeout 45 python3 "$repo_root/scripts/test-channel-open-under-load.py" \
   --proxy-port "$socks_port" --target-host 127.0.0.1 \
   --echo-port "$echo_port" --stall-port "$channel_open_stall_port" \
@@ -584,7 +599,7 @@ cat "$work/channel-open-under-load.log"
 # application-level channel-open response time. This separates local scheduling
 # delay from the SSH request/confirmation round trip instead of inferring one from
 # total SOCKS5 CONNECT latency.
-python3 - "$log" "$channel_open_log_start" "$echo_port" <<'PYMETRICS'
+python3 - "$channel_log" "$channel_open_log_start" "$echo_port" <<'PYMETRICS'
 import math, re, sys
 
 path, start_line, echo_port = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -623,13 +638,13 @@ report("SSH channel-open request/confirmation", [round_trip[key] for key in comm
 PYMETRICS
 # The test is intentionally run without reconnects: all phases must share the
 # original single SSH session, otherwise the scheduling result would be invalid.
-session_count="$(grep -c 'Established SSH session' "$log" || true)"
+session_count="$(grep -c 'Established SSH session' "$channel_log" || true)"
 [[ "$session_count" == 1 ]] || { echo "expected exactly one SSH session during channel-open load test, found ${session_count}" >&2; exit 1; }
 echo "PASS: all channel-open load phases used one unchanged SSH session"
 for diagnostic in russh_channel_open_enqueue russh_channel_open_dispatch russh_channel_window_credit_blocked; do
-  grep -q "$diagnostic" "$log" || { echo "missing expected russh diagnostic: $diagnostic" >&2; exit 1; }
+  grep -q "$diagnostic" "$channel_log" || { echo "missing expected russh diagnostic: $diagnostic" >&2; exit 1; }
 done
-stall_channel_id="$(python3 - "$log" "$channel_open_stall_port" <<'PYLOG'
+stall_channel_id="$(python3 - "$channel_log" "$channel_open_stall_port" <<'PYLOG'
 import re, sys
 log_path, port = sys.argv[1:]
 pattern = re.compile(r"russh_channel_open_dispatch .*channel_id=(\d+) destination=127\.0\.0\.1:" + re.escape(port) + r"\b")
@@ -641,14 +656,19 @@ for line in open(log_path, errors="replace"):
 PYLOG
 )"
 [[ -n "$stall_channel_id" ]] || { echo "could not correlate stalled destination to an SSH channel ID" >&2; exit 1; }
-grep -q "russh_channel_window_credit_blocked channel=${stall_channel_id} " "$log" || {
+grep -q "russh_channel_window_credit_blocked channel=${stall_channel_id} " "$channel_log" || {
   echo "stalled destination channel ${stall_channel_id} never exhausted SSH peer window credit" >&2
   exit 1
 }
 echo "PASS: russh enqueue, dispatch and peer-window exhaustion observed on stalled channel ${stall_channel_id}"
-echo "russh internal observations: pending_data gate activations=$(grep -c 'russh_session_flow_gate .*has_any_pending_data=true' "$log" || true), channel-data queue waits >=1ms=$(grep -c 'russh_channel_data_queue_wait' "$log" || true), ordinary queue full samples=$(grep -c 'queue_occupancy_before=10' "$log" || true)"
+echo "russh internal observations: pending_data gate activations=$(grep -c 'russh_session_flow_gate .*has_any_pending_data=true' "$channel_log" || true), channel-data queue waits >=1ms=$(grep -c 'russh_channel_data_queue_wait' "$channel_log" || true), ordinary queue full samples=$(grep -c 'queue_occupancy_before=10' "$channel_log" || true)"
 echo "russh Session diagnostic samples:"
-grep -E 'russh_channel_open_(enqueue|dispatch)|russh_session_(flow_gate|pending_data_cleared)|russh_channel_window_credit_(blocked|wait)|russh_channel_data_queue_wait' "$log" | head -40 || true
+grep -E 'russh_channel_open_(enqueue|dispatch)|russh_session_(flow_gate|pending_data_cleared)|russh_channel_window_credit_(blocked|wait)|russh_channel_data_queue_wait' "$channel_log" | head -40 || true
+
+# Restore the bounded high-concurrency profile before the 1024/2048 tunnel runs.
+kill "$proxy_pid"; wait "$proxy_pid" 2>/dev/null || true; proxy_pid=""
+RUST_LOG=debug "$binary" -c "$config" --no-ui --log-format systemd >"$log" 2>&1 & proxy_pid=$!
+wait_log "$log" 'Established SSH session #1' 'high-concurrency SSH session'
 
 # Exercise real, simultaneously open SSH direct-tcpip channels at the requested scale.
 for count in 1024 2048; do

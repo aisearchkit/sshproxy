@@ -124,19 +124,52 @@ mod production_safety_tests {
   }
 
   #[test]
-  fn default_connection_and_buffer_limits_fit_the_memory_budget() {
-    assert!(buffer_budget_within_limit(1024, 32 * 1024));
+  fn file_descriptor_capacity_reserves_runtime_descriptors() {
+    assert_eq!(connection_capacity_from_nofile(1024), 992);
+    assert_eq!(connection_capacity_from_nofile(64), 32);
+    assert_eq!(connection_capacity_from_nofile(16), 0);
   }
 
   #[test]
-  fn accepts_exactly_the_configured_memory_budget() {
-    assert!(buffer_budget_within_limit(1024, 256 * 1024));
+  fn default_connection_and_buffer_limits_fit_the_memory_budget() {
+    assert!(buffer_budget_within_limit(
+      1024,
+      32 * 1024,
+      crate::config::DEFAULT_SSH_WINDOW_SIZE,
+      8 * 1024 * 1024
+    ));
+  }
+
+  #[test]
+  fn memory_budget_supports_two_thousand_forty_eight_default_sized_tunnels() {
+    assert!(buffer_budget_within_limit(2048, 32 * 1024, 128 * 1024, 8 * 1024 * 1024));
+    assert!(!buffer_budget_within_limit(
+      4096,
+      32 * 1024,
+      128 * 1024,
+      8 * 1024 * 1024
+    ));
+  }
+
+  #[test]
+  fn rejects_a_large_per_connection_memory_budget() {
+    assert!(!buffer_budget_within_limit(
+      1024,
+      256 * 1024,
+      crate::config::DEFAULT_SSH_WINDOW_SIZE,
+      8 * 1024 * 1024
+    ));
   }
 
   #[test]
   fn rejects_memory_budget_overflow_and_excessive_capacity() {
-    assert!(!buffer_budget_within_limit(1024, 256 * 1024 + 1));
-    assert!(!buffer_budget_within_limit(usize::MAX, usize::MAX));
+    assert!(!buffer_budget_within_limit(
+      1024,
+      256 * 1024 + 1,
+      crate::config::DEFAULT_SSH_WINDOW_SIZE,
+      8 * 1024 * 1024
+    ));
+    assert!(!buffer_budget_within_limit(usize::MAX, usize::MAX, u32::MAX, u32::MAX));
   }
   async fn wait_for_active(metrics: &Metrics, expected: u64) {
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -203,6 +236,7 @@ mod production_safety_tests {
       metrics.clone(),
       reporter.clone(),
       shutdown_rx.clone(),
+      tokio_util::sync::CancellationToken::new(),
     ));
     let socks_server = tokio::spawn(crate::proxy_socks5::serve_requests(
       socks_listener,
@@ -220,6 +254,7 @@ mod production_safety_tests {
       metrics.clone(),
       reporter,
       shutdown_rx,
+      tokio_util::sync::CancellationToken::new(),
     ));
 
     let mut clients = Vec::new();

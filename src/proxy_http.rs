@@ -68,6 +68,7 @@ struct HttpContext<C> {
   permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
   conn_guard: Arc<Mutex<Option<ActiveConnGuard>>>,
   background: TaskTracker,
+  force_cancel: tokio_util::sync::CancellationToken,
 }
 
 impl<C> Clone for HttpContext<C> {
@@ -82,6 +83,7 @@ impl<C> Clone for HttpContext<C> {
       permit: self.permit.clone(),
       conn_guard: self.conn_guard.clone(),
       background: self.background.clone(),
+      force_cancel: self.force_cancel.clone(),
     }
   }
 }
@@ -93,6 +95,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
   metrics: Arc<Metrics>,
   reporter: Arc<ConnectReporter>,
   shutdown: watch::Receiver<bool>,
+  force_cancel: tokio_util::sync::CancellationToken,
 ) {
   let config = Arc::new(config);
   let next_conn_nr = AtomicU64::new(1);
@@ -106,7 +109,8 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
     shutdown,
     connection_limit,
     "HTTP",
-    move |stream, src, permit| {
+    force_cancel.clone(),
+    move |stream, src, permit, task_cancel| {
       let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
       log::debug!("#{conn_nr}: Accepted connection from {src}");
       // Small writes (TLS handshakes, interactive traffic) shouldn't wait for Nagle.
@@ -122,6 +126,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
         // The gauge follows the TCP connection, including an upgraded CONNECT task.
         conn_guard: Arc::new(Mutex::new(Some(metrics.http_conn_started()))),
         background: connection_background.clone(),
+        force_cancel: force_cancel.clone(),
       };
       let task_shutdown = connection_shutdown.clone();
       async move {
@@ -146,17 +151,26 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
           // value before awaiting changed() so a racing shutdown signal is not missed.
           if *connection_shutdown.borrow() {
             connection.as_mut().graceful_shutdown();
-            break connection.await;
+            break tokio::select! {
+              biased;
+              _ = task_cancel.cancelled() => Ok(()),
+              result = &mut connection => result,
+            };
           }
           tokio::select! {
             biased;
             result = &mut connection => break result,
+            _ = task_cancel.cancelled() => break Ok(()),
             changed = connection_shutdown.changed() => {
               if changed.is_err() || *connection_shutdown.borrow() {
                 // Stop keep-alive reuse but let the current request finish. CONNECT
                 // upgrades are tracked separately and continue through the drain.
                 connection.as_mut().graceful_shutdown();
-                break connection.await;
+                break tokio::select! {
+                  biased;
+                  _ = task_cancel.cancelled() => Ok(()),
+                  result = &mut connection => result,
+                };
               }
             }
           }
@@ -231,6 +245,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     permit,
     conn_guard,
     background,
+    force_cancel,
   } = context;
   let uri = req.uri();
   if uri.scheme().is_some() {
@@ -283,11 +298,17 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     crate::log_throttle::human_duration(connect_started.elapsed())
   );
   let upgrade_started = Instant::now();
+  let tunnel_cancel = force_cancel.clone();
   background.spawn(async move {
     let _tunnel_permit = tunnel_permit;
     let _tunnel_guard = tunnel_guard;
-    match hyper::upgrade::on(req).await {
-      Ok(upgraded) => {
+    let upgrade_result = tokio::select! {
+      biased;
+      _ = tunnel_cancel.cancelled() => None,
+      result = hyper::upgrade::on(req) => Some(result),
+    };
+    match upgrade_result {
+      Some(Ok(upgraded)) => {
         log::trace!(
           "trace={} #{conn_nr} HTTP CONNECT client upgrade completed for {dst}; upgrade_wait={}; request_elapsed={}",
           trace.id,
@@ -297,8 +318,16 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
         let mut conn = pin!(conn);
         let mut upgraded = TokioIo::new(upgraded);
         let started = Instant::now();
-        match crate::tunnel::copy_bidirectional(&mut upgraded, &mut conn, buffer_size).await {
-          Ok(stats) => reporter.tunnel_completed(
+        let copy_result =
+          crate::tunnel::copy_bidirectional_cancelable(&mut upgraded, &mut conn, buffer_size, &tunnel_cancel).await;
+        if copy_result.is_ok() && copy_result.as_ref().is_ok_and(Option::is_none) {
+          log::info!(
+            "trace={} #{conn_nr}: cancelling HTTP CONNECT tunnel during forced shutdown",
+            trace.id
+          );
+        }
+        match copy_result {
+          Ok(Some(stats)) => reporter.tunnel_completed(
             "http",
             conn_nr,
             trace.id,
@@ -320,6 +349,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
               peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
             },
           ),
+          Ok(None) => {}
         }
         if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
           log::error!(
@@ -328,9 +358,22 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
           );
         }
       }
-      Err(e) => {
+      Some(Err(e)) => {
         log::warn!(
           "trace={} #{conn_nr}: HTTP CONNECT client upgrade failed for {dst}: {e}",
+          trace.id
+        );
+        let mut conn = pin!(conn);
+        if let Err(e) = async_close::close_with_timeout(&mut conn, Duration::from_secs(3)).await {
+          log::error!(
+            "trace={} #{conn_nr}: failed to close downstream connection: {e}",
+            trace.id
+          );
+        }
+      }
+      None => {
+        log::info!(
+          "trace={} #{conn_nr}: cancelling pending HTTP CONNECT upgrade during forced shutdown",
           trace.id
         );
         let mut conn = pin!(conn);

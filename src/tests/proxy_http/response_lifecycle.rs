@@ -28,6 +28,7 @@ async fn delayed_response_after_body_flush_is_not_limited_by_request_send_timeou
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let upstream_task = tokio::spawn(async move {
@@ -112,6 +113,7 @@ async fn early_upstream_response_is_forwarded_while_client_body_is_still_uploadi
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let upstream_task = tokio::spawn(async move {
@@ -223,6 +225,7 @@ async fn response_timeout_cleans_up_upstream_and_client_keep_alive_can_continue(
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let upstream_task = tokio::spawn(async move {

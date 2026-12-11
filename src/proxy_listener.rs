@@ -17,9 +17,10 @@ pub async fn serve<F, Fut>(
   mut shutdown: watch::Receiver<bool>,
   connection_limit: Arc<Semaphore>,
   protocol: &'static str,
+  force_cancel: tokio_util::sync::CancellationToken,
   mut on_connection: F,
 ) where
-  F: FnMut(TcpStream, SocketAddr, OwnedSemaphorePermit) -> Fut + Send + 'static,
+  F: FnMut(TcpStream, SocketAddr, OwnedSemaphorePermit, tokio_util::sync::CancellationToken) -> Fut + Send + 'static,
   Fut: Future<Output = ()> + Send + 'static,
 {
   let mut accept_backoff = Duration::from_millis(10);
@@ -64,7 +65,8 @@ pub async fn serve<F, Fut>(
             }
           }
         };
-        tasks.spawn(on_connection(stream, src, permit));
+        let connection = on_connection(stream, src, permit, force_cancel.clone());
+        tasks.spawn(connection);
       }
       Err(error) => {
         log::error!(
@@ -108,7 +110,8 @@ mod tests {
       shutdown_rx,
       Arc::new(Semaphore::new(4)),
       "test",
-      move |_stream, _src, permit| {
+      tokio_util::sync::CancellationToken::new(),
+      move |_stream, _src, permit, _cancel| {
         let completed = task_completed.clone();
         let started = task_started.clone();
         async move {
@@ -151,7 +154,8 @@ mod tests {
       shutdown_rx,
       Arc::new(Semaphore::new(1)),
       "test",
-      move |_stream, _src, _permit| {
+      tokio_util::sync::CancellationToken::new(),
+      move |_stream, _src, _permit, _cancel| {
         let accepted = task_accepted.clone();
         async move {
           accepted.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +182,8 @@ mod tests {
       shutdown_rx,
       Arc::new(Semaphore::new(1)),
       "test",
-      move |_stream, _src, permit| {
+      tokio_util::sync::CancellationToken::new(),
+      move |_stream, _src, permit, _cancel| {
         let started = started_tx.clone();
         async move {
           let _permit = permit;

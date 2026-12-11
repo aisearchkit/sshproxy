@@ -36,6 +36,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
   metrics: Arc<Metrics>,
   reporter: Arc<ConnectReporter>,
   shutdown: watch::Receiver<bool>,
+  force_cancel: tokio_util::sync::CancellationToken,
 ) {
   let config = Arc::new(config);
   let next_conn_nr = AtomicU64::new(1);
@@ -46,7 +47,8 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
     shutdown,
     connection_limit,
     "SOCKS5",
-    move |stream, src, permit| {
+    force_cancel.clone(),
+    move |stream, src, permit, task_cancel| {
       let conn_nr = next_conn_nr.fetch_add(1, Ordering::Relaxed);
       let trace = crate::trace::TraceContext::new();
       log::trace!(
@@ -63,7 +65,7 @@ pub async fn serve_requests<C: Connector + Sync + Send + 'static>(
       let metrics = metrics.clone();
       async move {
         let _permit = permit;
-        handle_request(request, config, stream, connector, reporter, metrics).await;
+        handle_request(request, config, stream, connector, reporter, metrics, task_cancel).await;
         drop(conn_guard);
       }
     },
@@ -109,11 +111,17 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
   connector: Arc<C>,
   reporter: Arc<ConnectReporter>,
   metrics: Arc<Metrics>,
+  force_cancel: tokio_util::sync::CancellationToken,
 ) {
   let RequestMeta { conn_nr, trace, src } = request;
   let request_started = Instant::now();
   let req_deadline = request_started.add(config.negotiation_timeout);
-  let proto = match timeout_at(req_deadline, Socks5ServerProtocol::accept_no_auth(stream)).await {
+  let proto_result = tokio::select! {
+    biased;
+    _ = force_cancel.cancelled() => return,
+    result = timeout_at(req_deadline, Socks5ServerProtocol::accept_no_auth(stream)) => result,
+  };
+  let proto = match proto_result {
     Ok(Ok(proto)) => proto,
     Ok(Err(e)) => {
       log::warn!(
@@ -132,7 +140,12 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       return;
     }
   };
-  let (proto, dst) = match timeout_at(req_deadline, proto.read_command()).await {
+  let command_result = tokio::select! {
+    biased;
+    _ = force_cancel.cancelled() => return,
+    result = timeout_at(req_deadline, proto.read_command()) => result,
+  };
+  let (proto, dst) = match command_result {
     Ok(Ok((proto, command, dst))) => {
       if command != Socks5Command::TCPConnect {
         log::warn!("trace={} #{conn_nr}: unsupported SOCKS5 command {command:?}", trace.id);
@@ -192,7 +205,12 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
   );
   log::debug!("trace={} #{conn_nr}: starting SSH destination connect", trace.id);
   let connect_started = Instant::now();
-  let conn = match crate::trace::scope(trace, connector.connect(&dst, &src, config.connect_timeouts)).await {
+  let connect_result = tokio::select! {
+    biased;
+    _ = force_cancel.cancelled() => return,
+    result = crate::trace::scope(trace, connector.connect(&dst, &src, config.connect_timeouts)) => result,
+  };
+  let conn = match connect_result {
     Ok(conn) => {
       reporter.success(&dst);
       conn
@@ -209,7 +227,16 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       return;
     }
   };
-  let mut stream = match timeout(config.negotiation_timeout, proto.reply_success(REPLY_ADDR)).await {
+  let reply_result = tokio::select! {
+    biased;
+    _ = force_cancel.cancelled() => {
+      let conn = pin!(conn);
+      close_conn(conn_nr, trace.id, conn).await;
+      return;
+    }
+    result = timeout(config.negotiation_timeout, proto.reply_success(REPLY_ADDR)) => result,
+  };
+  let mut stream = match reply_result {
     Ok(Ok(stream)) => stream,
     Ok(Err(e)) => {
       log::warn!(
@@ -235,8 +262,8 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
   let mut conn = pin!(conn);
   let buffer_size = config.buffer_size;
   let started = Instant::now();
-  match crate::tunnel::copy_bidirectional(&mut stream, &mut conn, buffer_size).await {
-    Ok(stats) => reporter.tunnel_completed(
+  match crate::tunnel::copy_bidirectional_cancelable(&mut stream, &mut conn, buffer_size, &force_cancel).await {
+    Ok(Some(stats)) => reporter.tunnel_completed(
       "socks5",
       conn_nr,
       trace.id,
@@ -257,6 +284,10 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
         error,
         peer_eof_kind: conn.as_ref().get_ref().peer_eof_kind(),
       },
+    ),
+    Ok(None) => log::info!(
+      "trace={} #{conn_nr}: cancelling SOCKS5 tunnel during forced shutdown",
+      trace.id
     ),
   }
   close_conn(conn_nr, trace.id, conn).await;

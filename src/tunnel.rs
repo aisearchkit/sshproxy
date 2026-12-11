@@ -327,6 +327,27 @@ where
   })
 }
 
+/// Copies both tunnel directions until normal half-close completion, an I/O error,
+/// or an explicit forced-shutdown cancellation. Cancellation drops both directional
+/// copy futures together; callers retain ownership of the streams and can close the
+/// upstream SSH channel with their normal bounded close path.
+pub async fn copy_bidirectional_cancelable<C, U>(
+  client: &mut C,
+  upstream: &mut U,
+  buffer_size: usize,
+  cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Stats>, CopyError>
+where
+  C: AsyncRead + AsyncWrite + Unpin,
+  U: AsyncRead + AsyncWrite + Unpin,
+{
+  tokio::select! {
+    biased;
+    _ = cancel.cancelled() => Ok(None),
+    result = copy_bidirectional(client, upstream, buffer_size) => result.map(Some),
+  }
+}
+
 #[cfg(test)]
 #[path = "tests/tunnel.rs"]
 mod tests;

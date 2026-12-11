@@ -123,7 +123,7 @@ mod ssh_tuning_tests {
   #[test]
   fn resolved_ssh_tuning_preserves_explicit_values() {
     let raw: SshConfig = serde_saphyr::from_reader(
-      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nbackoff:\n  min_delay: 200ms\n  max_delay: 4s\n  factor: 1.5\nkeepalive:\n  interval: 17s\n  threshold: 4\nlog_repeat_interval: 2m\nwindow_size: 8M\nmax_packet_size: 64K\n".as_bytes(),
+      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nbackoff:\n  min_delay: 200ms\n  max_delay: 4s\n  factor: 1.5\nkeepalive:\n  interval: 17s\n  threshold: 4\nlog_repeat_interval: 2m\nwindow_size: 8M\nmax_packet_size: 60K\n".as_bytes(),
     )
     .unwrap();
     let resolved = raw.resolve_tuning();
@@ -134,7 +134,7 @@ mod ssh_tuning_tests {
     assert_eq!(resolved.keepalive_threshold, 4);
     assert_eq!(resolved.log_repeat_interval, Duration::from_secs(120));
     assert_eq!(resolved.window_size, 8 * 1024 * 1024);
-    assert_eq!(resolved.max_packet_size, 64 * 1024);
+    assert_eq!(resolved.max_packet_size, 60 * 1024);
   }
 
   #[test]
@@ -173,6 +173,14 @@ mod ssh_tuning_tests {
       "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nmax_packet_size: 1K\n".as_bytes(),
     );
     assert!(too_small.is_err());
+  }
+
+  #[test]
+  fn max_packet_size_rejects_values_russh_would_log_as_invalid() {
+    let config: Result<SshConfig, _> = serde_saphyr::from_reader(
+      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nmax_packet_size: 66K\n".as_bytes(),
+    );
+    assert!(config.is_err());
   }
 
   #[test]

@@ -25,14 +25,20 @@ type ConnResult = Result<PendingChannel<russh::Channel<russh::client::Msg>>, rus
 /// orphaned channel when the buffered result is discarded during cancellation.
 struct PendingChannel<T> {
   value: Option<T>,
-  cleanup: fn(T),
+  cleanup: fn(T, Arc<crate::metrics::Metrics>),
+  metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl<T> PendingChannel<T> {
-  fn with_cleanup(value: T, cleanup: fn(T)) -> Self {
+  fn with_cleanup(
+    value: T,
+    metrics: Arc<crate::metrics::Metrics>,
+    cleanup: fn(T, Arc<crate::metrics::Metrics>),
+  ) -> Self {
     Self {
       value: Some(value),
       cleanup,
+      metrics,
     }
   }
 
@@ -42,13 +48,18 @@ impl<T> PendingChannel<T> {
 }
 
 impl PendingChannel<russh::Channel<russh::client::Msg>> {
-  fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
-    Self::with_cleanup(channel, close_channel_on_drop)
+  fn new(channel: russh::Channel<russh::client::Msg>, metrics: Arc<crate::metrics::Metrics>) -> Self {
+    Self::with_cleanup(channel, metrics, close_channel_on_drop)
   }
 
   async fn close(mut self) {
     if let Some(channel) = self.value.take() {
-      let _ = tokio::time::timeout(Duration::from_secs(3), channel.close()).await;
+      // Even a late-open cleanup belongs to the same shutdown barrier as channels
+      // dropped by active tunnels. Do not await it in the detached open task and
+      // leave an untracked close future behind if that task is cancelled.
+      self
+        .metrics
+        .spawn_channel_close(async move { channel.close().await.map_err(|_| ()) }, false);
     }
   }
 }
@@ -56,17 +67,13 @@ impl PendingChannel<russh::Channel<russh::client::Msg>> {
 impl<T> Drop for PendingChannel<T> {
   fn drop(&mut self) {
     if let Some(value) = self.value.take() {
-      (self.cleanup)(value);
+      (self.cleanup)(value, self.metrics.clone());
     }
   }
 }
 
-fn close_channel_on_drop(channel: russh::Channel<russh::client::Msg>) {
-  if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-    runtime.spawn(async move {
-      let _ = tokio::time::timeout(Duration::from_secs(3), channel.close()).await;
-    });
-  }
+fn close_channel_on_drop(channel: russh::Channel<russh::client::Msg>, metrics: Arc<crate::metrics::Metrics>) {
+  metrics.spawn_channel_close(async move { channel.close().await.map_err(|_| ()) }, false);
 }
 
 /// How a single `direct-tcpip` channel-open attempt failed.
@@ -242,7 +249,7 @@ pub(super) async fn open_channel(
       .await;
     let open_elapsed = attempt_started_at.elapsed();
     let result = match result {
-      Ok(Some(channel)) => Ok(PendingChannel::new(channel)),
+      Ok(Some(channel)) => Ok(PendingChannel::new(channel, context.metrics.clone())),
       Ok(None) => {
         if let Some(metric_guard) = metric_guard.as_mut() {
           metric_guard.finish(open_elapsed, ChannelOpenOutcome::Error);

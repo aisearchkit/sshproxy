@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.19] — SSH channel cleanup, bounded capacity and backpressure safety (2026-12-11)
+
+### Capacity and resource admission
+
+- Include the SSH channel receive window and per-channel/task state in the conservative per-tunnel memory admission estimate, with the shared Jump Host channel window accounted for once.
+- Reduce the default SSH channel window to 128 KiB so the default 1024-tunnel configuration fits the 512 MiB admission budget; oversized custom configurations are rejected or admit fewer connections.
+- On Linux, cap accepted proxy connections using the soft `RLIMIT_NOFILE` with a 32-descriptor reserve, and recover capacity after clients release descriptors.
+- Reject SSH `max_packet_size` values above the russh transport limit rather than allowing invalid values to reach the runtime.
+
+### SSH channel and Session lifecycle
+
+- Track asynchronous SSH channel-close work, bound individual close operations, expose in-flight/completed/error/timeout metrics, and wait for tracked close work before disconnecting SSH during shutdown.
+- Drain bytes already queued by russh before surfacing Session invalidation, preserving data accepted before the invalidation boundary.
+- Add real russh regression coverage for queued-data/invalidation ordering and strengthen shutdown assertions for channel-close completion.
+
+### Backpressure, dependency audit and validation
+
+- Extend the SOCKS5 soak harness with deliberate non-reading-client backpressure/recovery cycles and an optional sampled RSS ceiling.
+- Update `p521` to 0.14.1 and keep the dependency audit scoped to the remaining wasm32-only `chrono` maintenance notice, which is absent from native release target graphs.
+- Add isolated release-mode baselines for global byte counters, destination-tracker mutex operations and russh channel-adapter construction. No speculative hot-path redesign was made without repeatable before/after evidence.
+- Increase application coverage to 194 passing tests; all-feature Clippy, formatting, dependency audit, release build, checksum tooling and deployment transaction tests pass.
+- Real OpenSSH integration passed, including 1024/2048 concurrent tunnels, low-FD admission/recovery, direct and Jump Host recovery, TLS FIN/RST, and channel-open responsiveness under bulk traffic and forced backpressure.
+- Real OpenSSH shutdown passed with 16 active tunnels and 48 deliberate 1 MiB backpressure/recovery cycles; channel-close and Session accounting completed before SSH disconnect.
+- The short backpressure smoke is not a substitute for a production-equivalent 6/24-hour soak. Production acceptance remains open pending representative deployment measurements and operator sign-off.
+
 ## [0.0.18] — SSH open retry recovery and tunnel close timelines (2026-12-10)
 
 ### Repository structure and maintainability

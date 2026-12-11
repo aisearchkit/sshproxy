@@ -1,6 +1,25 @@
 use super::*;
 use tokio::net::TcpListener;
 
+#[tokio::test]
+async fn channel_close_tracker_waits_for_cleanup_and_exports_counters() {
+  let metrics = Metrics::new();
+  metrics.spawn_channel_close(
+    async move {
+      tokio::time::sleep(Duration::from_millis(20)).await;
+      Ok(())
+    },
+    false,
+  );
+  assert!(metrics.wait_for_channel_closes().await);
+  assert!(metrics.render().contains("sshproxy_ssh_channel_close_in_flight 0"));
+  assert!(
+    metrics
+      .render()
+      .contains("sshproxy_ssh_channel_close_completed_total 1")
+  );
+}
+
 #[test]
 fn poisoned_destination_callback_runs_without_holding_registration_lock() {
   let metrics = Metrics::new();
@@ -199,4 +218,32 @@ mod endpoint_tests {
 
     stop(shutdown, server).await;
   }
+}
+
+#[test]
+#[ignore = "standalone release-mode multi-threaded metrics hot-path benchmark"]
+fn benchmark_global_byte_counter_contention() {
+  const THREADS: usize = 8;
+  const ITERATIONS: usize = 1_000_000;
+  let metrics = Metrics::new();
+  let started = std::time::Instant::now();
+  std::thread::scope(|scope| {
+    for _ in 0..THREADS {
+      let metrics = metrics.clone();
+      scope.spawn(move || {
+        for _ in 0..ITERATIONS {
+          metrics.record_tx(128);
+          metrics.record_rx(128);
+        }
+      });
+    }
+  });
+  let elapsed = started.elapsed();
+  let operations = (THREADS * ITERATIONS * 2) as f64;
+  eprintln!(
+    "metrics byte-counter benchmark: threads={THREADS} updates={} elapsed={elapsed:?} ns/update={:.1} Mupdates/s={:.2}",
+    operations as u64,
+    elapsed.as_nanos() as f64 / operations,
+    operations / elapsed.as_secs_f64() / 1_000_000.0,
+  );
 }

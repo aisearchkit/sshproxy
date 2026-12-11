@@ -78,6 +78,7 @@ pub(super) async fn start_proxy<C: Connector + Sync + Send + 'static>(
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
   (addr, shutdown_tx, server)
 }

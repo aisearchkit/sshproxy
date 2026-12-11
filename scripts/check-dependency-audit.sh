@@ -40,13 +40,10 @@ for category, entries in warnings.items():
             package.get("version"),
         ))
 
-# Exact, reviewed informational notices only: chrono is wasm32-only and
-# pin-project-lite is already pinned transitively in Cargo.lock. A yanked
-# release cannot be selected by a fresh resolver, but existing lockfiles remain
-# reproducible; keep this exception version-specific and re-review on upgrades.
+# Exact, reviewed informational notice only: chrono is wasm32-only and is
+# explicitly checked absent from every native release target below.
 allowed = {
     ("unmaintained", "unmaintained", "RUSTSEC-2026-0543", "chrono", "0.4.45"),
-    ("yanked", "yanked", None, "pin-project-lite", "0.2.17"),
 }
 if any(item not in allowed for item in observed) or len(observed) > len(allowed):
     print("Dependency audit reported an unreviewed warning:", file=sys.stderr)

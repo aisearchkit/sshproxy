@@ -31,6 +31,7 @@ async fn empty_request_body_waits_for_request_headers_to_flush() {
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let mut client = TcpStream::connect(addr).await.unwrap();
@@ -74,6 +75,7 @@ async fn request_send_timeout_bounds_a_backpressured_upload() {
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let (drain_upstream_tx, drain_upstream_rx) = tokio::sync::oneshot::channel();
@@ -140,6 +142,7 @@ async fn response_header_timeout_starts_after_request_body_is_flushed() {
     Metrics::new(),
     Arc::new(ConnectReporter::new(Duration::ZERO)),
     shutdown_rx,
+    tokio_util::sync::CancellationToken::new(),
   ));
 
   let upstream_task = tokio::spawn(async move {

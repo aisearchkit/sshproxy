@@ -10,11 +10,13 @@
 //! have made those visible in real time instead.
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio_util::task::TaskTracker;
 
 const ORD: Ordering = Ordering::Relaxed;
 
@@ -66,6 +68,11 @@ pub struct Snapshot {
   pub ssh_poisoned: usize,
   pub socks5: ConnStats,
   pub http: ConnStats,
+  pub ssh_channel_open_in_flight: u64,
+  pub ssh_channel_close_in_flight: u64,
+  pub ssh_channel_close_completed: u64,
+  pub ssh_channel_close_errors: u64,
+  pub ssh_channel_close_timeouts: u64,
   pub tx_bytes: u64,
   pub rx_bytes: u64,
   pub uptime: Duration,
@@ -114,6 +121,11 @@ pub struct Metrics {
   ssh_channel_open_duration_count: AtomicU64,
   ssh_channel_open_duration_sum_nanos: AtomicU64,
   ssh_channel_open_duration_buckets: [AtomicU64; 9],
+  channel_close_tasks: TaskTracker,
+  channel_close_in_flight: AtomicI64,
+  channel_close_completed_total: AtomicU64,
+  channel_close_errors_total: AtomicU64,
+  channel_close_timeouts_total: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +170,11 @@ impl Metrics {
       ssh_channel_open_duration_count: AtomicU64::new(0),
       ssh_channel_open_duration_sum_nanos: AtomicU64::new(0),
       ssh_channel_open_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+      channel_close_tasks: TaskTracker::new(),
+      channel_close_in_flight: AtomicI64::new(0),
+      channel_close_completed_total: AtomicU64::new(0),
+      channel_close_errors_total: AtomicU64::new(0),
+      channel_close_timeouts_total: AtomicU64::new(0),
     })
   }
 
@@ -278,6 +295,51 @@ impl Metrics {
     }
   }
 
+  pub fn record_channel_close_started(&self) {
+    self.channel_close_in_flight.fetch_add(1, ORD);
+  }
+
+  pub fn record_channel_close_timeout(&self) {
+    self.channel_close_timeouts_total.fetch_add(1, ORD);
+  }
+
+  pub fn record_channel_close_finished(&self, result: Result<(), ()>) {
+    self.channel_close_in_flight.fetch_sub(1, ORD);
+    match result {
+      Ok(()) => self.channel_close_completed_total.fetch_add(1, ORD),
+      Err(()) => self.channel_close_errors_total.fetch_add(1, ORD),
+    };
+  }
+
+  pub fn spawn_channel_close<F>(self: &Arc<Self>, future: F, already_started: bool)
+  where
+    F: Future<Output = Result<(), ()>> + Send + 'static,
+  {
+    if !already_started {
+      self.record_channel_close_started();
+    }
+    let metrics = self.clone();
+    self.channel_close_tasks.spawn(async move {
+      let result = match tokio::time::timeout(Duration::from_secs(3), future).await {
+        Ok(result) => result,
+        Err(_) => {
+          metrics.record_channel_close_timeout();
+          Err(())
+        }
+      };
+      metrics.record_channel_close_finished(result);
+    });
+  }
+
+  /// Stop accepting close tasks and wait for all tasks admitted by the completed
+  /// proxy drain. This barrier must run before the SSH session disconnects.
+  pub async fn wait_for_channel_closes(&self) -> bool {
+    self.channel_close_tasks.close();
+    tokio::time::timeout(Duration::from_secs(4), self.channel_close_tasks.wait())
+      .await
+      .is_ok()
+  }
+
   /// Bytes written into the tunnel (client -> destination).
   pub fn record_tx(&self, n: usize) {
     self.tx_bytes.fetch_add(n as u64, ORD);
@@ -303,6 +365,11 @@ impl Metrics {
       ssh_poisoned: self.poisoned_destinations_count(),
       socks5: conn(&self.socks5_active, &self.socks5_total, &self.socks5_failed),
       http: conn(&self.http_active, &self.http_total, &self.http_failed),
+      ssh_channel_open_in_flight: self.ssh_channel_open_in_flight.load(ORD).max(0) as u64,
+      ssh_channel_close_in_flight: self.channel_close_in_flight.load(ORD).max(0) as u64,
+      ssh_channel_close_completed: self.channel_close_completed_total.load(ORD),
+      ssh_channel_close_errors: self.channel_close_errors_total.load(ORD),
+      ssh_channel_close_timeouts: self.channel_close_timeouts_total.load(ORD),
       tx_bytes: self.tx_bytes.load(ORD),
       rx_bytes: self.rx_bytes.load(ORD),
       uptime: self.process_start.elapsed(),
@@ -507,6 +574,34 @@ impl Metrics {
       out,
       "sshproxy_ssh_channel_open_duration_seconds_sum {}",
       self.ssh_channel_open_duration_sum_nanos.load(ORD) as f64 / 1_000_000_000.0
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_close_in_flight",
+      "SSH channel close handshakes currently being completed.",
+      "gauge",
+      self.channel_close_in_flight.load(ORD).max(0).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_close_completed_total",
+      "SSH channel close cleanup operations completed.",
+      "counter",
+      self.channel_close_completed_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_close_errors_total",
+      "SSH channel close cleanup operations failed or were skipped.",
+      "counter",
+      self.channel_close_errors_total.load(ORD).to_string(),
+    );
+    write_metric(
+      &mut out,
+      "sshproxy_ssh_channel_close_timeouts_total",
+      "SSH channel close handshakes timed out.",
+      "counter",
+      self.channel_close_timeouts_total.load(ORD).to_string(),
     );
     write_metric(
       &mut out,

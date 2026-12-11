@@ -334,6 +334,9 @@ impl Connector {
   /// Stops reconnecting and gracefully disconnects the current SSH session. Call only
   /// after proxy connection tasks and their established tunnels have drained.
   pub async fn shutdown(&self) {
+    if !self.metrics.wait_for_channel_closes().await {
+      log::warn!("SSH channel close task tracking did not drain within 4s; continuing bounded session shutdown");
+    }
     let _ = self.shutdown_tx.send(true);
     let join = self.join.lock().unwrap().take();
     if let Some(mut join) = join {

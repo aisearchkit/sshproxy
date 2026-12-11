@@ -73,7 +73,7 @@ pub const DEFAULT_SSH_BACKOFF_FACTOR: f32 = 2.0;
 pub const DEFAULT_SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_SSH_KEEPALIVE_THRESHOLD: u16 = 3;
 pub const DEFAULT_SSH_LOG_REPEAT_INTERVAL: Duration = Duration::from_secs(60);
-pub const DEFAULT_SSH_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+pub const DEFAULT_SSH_WINDOW_SIZE: u32 = 128 * 1024;
 pub const DEFAULT_SSH_MAX_PACKET_SIZE: u32 = 32 * 1024;
 pub const DEFAULT_SSH_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SSH_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -265,7 +265,7 @@ pub struct SshConfig {
   /// russh's own list if omitted.
   #[serde(default)]
   pub kex: Option<Vec<String>>,
-  /// Per-channel SSH flow-control window. Defaults to russh's own 2MiB if omitted;
+  /// Per-channel SSH flow-control window. Defaults to the memory-budgeted 128KiB;
   /// raising it can help throughput on high-latency links carrying large
   /// transfers.
   #[serde(default, deserialize_with = "deserialize_ssh_window_size")]

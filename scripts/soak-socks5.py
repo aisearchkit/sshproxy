@@ -72,7 +72,23 @@ async def soak_worker(args, index: int, deadline: float, result: dict) -> None:
 
         sequence = 0
         payload = bytes(((offset + index) & 0xFF) for offset in range(args.payload_bytes))
+        next_backpressure = time.monotonic() + args.backpressure_interval_seconds
         while time.monotonic() < deadline:
+            if args.backpressure_hold_seconds and time.monotonic() >= next_backpressure:
+                # Deliberately stop reading while the target echoes this payload.
+                # The remote writer should block on SSH channel flow control until
+                # this client resumes reading, then recover without data loss.
+                writer.write(payload)
+                await asyncio.wait_for(writer.drain(), timeout=args.timeout)
+                await asyncio.sleep(args.backpressure_hold_seconds)
+                echoed = await asyncio.wait_for(reader.readexactly(len(payload)), timeout=args.timeout)
+                if echoed != payload:
+                    raise RuntimeError("backpressure recovery payload mismatch")
+                result["round_trips"] += 1
+                result["backpressure_events"] += 1
+                result["bytes_each_direction"] += len(payload)
+                next_backpressure = time.monotonic() + args.backpressure_interval_seconds
+                continue
             started = time.perf_counter()
             writer.write(payload)
             await asyncio.wait_for(writer.drain(), timeout=args.timeout)
@@ -120,6 +136,12 @@ async def main() -> int:
     parser.add_argument("--payload-bytes", type=int, default=65536)
     parser.add_argument("--interval-ms", type=float, default=0, help="idle between echo round trips per tunnel")
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--backpressure-hold-seconds", type=float, default=0,
+                        help="periodically pause reads while the target echoes a payload")
+    parser.add_argument("--backpressure-interval-seconds", type=float, default=60,
+                        help="seconds between deliberate backpressure intervals")
+    parser.add_argument("--rss-limit-mib", type=float,
+                        help="fail if sampled sshproxy peak RSS exceeds this MiB limit")
     parser.add_argument("--latency-sample-every", type=int, default=100)
     parser.add_argument("--pid", type=int, help="sshproxy PID; samples Linux RSS, CPU and FD count")
     parser.add_argument("--report-json", type=Path, help="write machine-readable results to this path")
@@ -128,8 +150,10 @@ async def main() -> int:
         parser.error("ports must be in 1..65535")
     if args.duration_seconds <= 0 or args.concurrency < 1 or args.payload_bytes < 1:
         parser.error("duration, concurrency and payload bytes must be positive")
-    if args.interval_ms < 0 or args.timeout <= 0 or args.latency_sample_every < 1:
-        parser.error("interval must be non-negative; timeout and latency sample interval must be positive")
+    if (args.interval_ms < 0 or args.timeout <= 0 or args.latency_sample_every < 1
+            or args.backpressure_hold_seconds < 0 or args.backpressure_interval_seconds <= 0
+            or (args.rss_limit_mib is not None and args.rss_limit_mib <= 0)):
+        parser.error("interval/backpressure hold must be non-negative; backpressure interval, timeout, sample interval and RSS limit must be positive")
 
     before = process_snapshot(args.pid)
     peaks = {
@@ -141,7 +165,7 @@ async def main() -> int:
     started = time.monotonic()
     deadline = started + args.duration_seconds
     results = [
-        {"established": False, "round_trips": 0, "bytes_each_direction": 0, "latency_ms": [], "error": None}
+        {"established": False, "round_trips": 0, "backpressure_events": 0, "bytes_each_direction": 0, "latency_ms": [], "error": None}
         for _ in range(args.concurrency)
     ]
     await asyncio.gather(*(soak_worker(args, i, deadline, result) for i, result in enumerate(results)))
@@ -154,6 +178,7 @@ async def main() -> int:
     established = sum(result["established"] for result in results)
     failures = [result["error"] for result in results if result["error"]]
     round_trips = sum(result["round_trips"] for result in results)
+    backpressure_events = sum(result["backpressure_events"] for result in results)
     bytes_each_direction = sum(result["bytes_each_direction"] for result in results)
     samples = sorted(sample for result in results for sample in result["latency_ms"])
     transferred = bytes_each_direction * 2
@@ -169,6 +194,7 @@ async def main() -> int:
         "established_tunnels": established,
         "failed_tunnels": len(failures),
         "round_trips": round_trips,
+        "backpressure_events": backpressure_events,
         "payload_bytes_each_direction": bytes_each_direction,
         "total_bytes_both_directions": transferred,
         "throughput_mib_per_second": transferred / max(elapsed, 1e-9) / 1024 / 1024,
@@ -181,7 +207,7 @@ async def main() -> int:
     }
     print(
         f"soak: {elapsed:.1f}s; tunnels={established}/{args.concurrency}; "
-        f"round_trips={round_trips}; failures={len(failures)}"
+        f"round_trips={round_trips}; backpressure_events={backpressure_events}; failures={len(failures)}"
     )
     print(
         f"bidirectional throughput: {report['throughput_mib_per_second']:.2f} MiB/s; "
@@ -204,7 +230,15 @@ async def main() -> int:
     if args.report_json:
         args.report_json.write_text(json.dumps(report, indent=2) + "\n")
         print(f"JSON report: {args.report_json}")
-    return 1 if failures or established != args.concurrency else 0
+    rss_over_limit = (
+        args.rss_limit_mib is not None
+        and peaks["rss_bytes"] > args.rss_limit_mib * 1024 * 1024
+    )
+    if args.backpressure_hold_seconds and backpressure_events == 0:
+        print("FAIL: no deliberate backpressure interval completed")
+    if rss_over_limit:
+        print(f"FAIL: sampled peak RSS {peaks['rss_bytes'] / 1048576:.1f} MiB exceeds limit {args.rss_limit_mib:.1f} MiB")
+    return 1 if failures or established != args.concurrency or rss_over_limit or (args.backpressure_hold_seconds and backpressure_events == 0) else 0
 
 
 if __name__ == "__main__":
