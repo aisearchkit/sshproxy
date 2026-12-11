@@ -37,7 +37,7 @@ proxy:
   #session_ready_timeout: 10s  # wait for a usable SSH Session (including recovery)
   #channel_open_timeout: 10s  # wait for one SSH direct-tcpip open operation (queue + reply)
   #tunnel_setup_timeout: 30s  # hard cap on the caller wait for all setup phases
-  #buffer_size: 32K
+  #buffer_size: 32K  # size suffixes accept K/k, M/m and G/g
   #max_connections: 1024  # default 1024; aggregate copy buffers, SSH receive windows and channel state are budgeted to 512 MiB
   #allow_unauthenticated_remote: true  # all non-loopback proxy/metrics listeners; firewall required
 
@@ -86,11 +86,11 @@ ssh:
   #kex: [curve25519-sha256]
   # Per-channel SSH flow-control receive window. Defaults to 128K; the memory budget accounts for this per tunnel. Raising it can help
   # throughput on high-latency links carrying large transfers.
-  #window_size: 128K
+  #window_size: 128K  # lowercase k/m/g suffixes are also accepted
   # Largest single SSH packet russh will emit. Defaults to 32K (the SSH
   # protocol's mandated minimum). Raising it trades a little latency for less
   # per-packet framing/MAC overhead on bulk transfers.
-  #max_packet_size: 32K  # valid range: 32K..65535 (russh limit)
+  #max_packet_size: 32K  # valid range: 32K..65535; k/m/g suffixes are case-insensitive
 ```
 
 HTTP timeout settings are scoped under `proxy.http` because they govern distinct stages

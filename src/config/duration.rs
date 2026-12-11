@@ -53,7 +53,10 @@ impl FromStr for ConfigBytes {
     }
     let bytes = s.as_bytes();
     let len = bytes.len();
-    let (suffix_len, bytes_in_unit) = match bytes[len - 1] {
+    // Accept conventional unit suffixes in either case (e.g. 128K and 128k).
+    // Keep the numeric portion unchanged so malformed values still fail parsing.
+    let unit = bytes[len - 1].to_ascii_uppercase();
+    let (suffix_len, bytes_in_unit) = match unit {
       b'K' => (1, 1_024),
       b'M' => (1, 1_024 * 1_024),
       b'G' => (1, 1_024 * 1_024 * 1_024),

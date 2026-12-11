@@ -40,8 +40,25 @@ mod config_bytes_tests {
 
   #[test]
   fn parse_config_bytes() {
-    let result = ConfigBytes::from_str("8K").map(|value| value.value);
-    assert_eq!(result, Ok(8192))
+    for (input, expected) in [
+      ("8K", 8 * 1024),
+      ("8k", 8 * 1024),
+      ("8M", 8 * 1024 * 1024),
+      ("8m", 8 * 1024 * 1024),
+      ("2G", 2 * 1024 * 1024 * 1024),
+      ("2g", 2 * 1024 * 1024 * 1024),
+      ("128", 128),
+    ] {
+      let result = ConfigBytes::from_str(input).map(|value| value.value);
+      assert_eq!(result, Ok(expected), "failed to parse {input}");
+    }
+  }
+
+  #[test]
+  fn parse_config_bytes_rejects_invalid_suffixes_and_overflow() {
+    for input in ["", "K", "8KB", "8b", "-8k", "18446744073709551615g"] {
+      assert!(ConfigBytes::from_str(input).is_err(), "accepted {input}");
+    }
   }
 }
 
@@ -55,6 +72,12 @@ mod ssh_tuning_tests {
     )
     .unwrap();
     assert_eq!(ok.window_size, Some(8 * 1024 * 1024));
+
+    let lowercase: SshConfig = serde_saphyr::from_reader(
+      "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nwindow_size: 128k\n".as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(lowercase.window_size, Some(128 * 1024));
 
     let too_big: Result<SshConfig, _> = serde_saphyr::from_reader(
       "user: u\nidentity_file: /k\nserver: 127.0.0.1\nserver_public_key_file: /p\nwindow_size: 512M\n".as_bytes(),

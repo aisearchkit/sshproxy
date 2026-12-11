@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.20] — Case-insensitive size units (2026-12-11)
+
+### Configuration compatibility
+
+- Accept lowercase and uppercase binary size suffixes (`k`/`K`, `m`/`M`, `g`/`G`) consistently for SSH channel windows, packet sizes and proxy buffers. Existing uppercase configurations remain unchanged; values such as `window_size: 128k` now parse as expected.
+- Add regression coverage for lowercase suffixes, plain byte counts, invalid suffixes and overflow.
+
 ## [0.0.19] — SSH channel cleanup, bounded capacity and backpressure safety (2026-12-11)
 
 ### Capacity and resource admission
