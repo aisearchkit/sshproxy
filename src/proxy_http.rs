@@ -292,6 +292,10 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
     return Ok(simple_response(503, "Connection state unavailable"));
   };
   let buffer_size = config.buffer_size;
+  log::info!(
+    "HTTP CONNECT  {dst}  ·  SSH channel {}",
+    crate::log_throttle::human_duration(connect_started.elapsed())
+  );
   log::trace!(
     "trace={} #{conn_nr} http_connect SSH tunnel established for {dst}; connect_elapsed={}",
     trace.id,

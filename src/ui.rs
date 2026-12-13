@@ -1,6 +1,5 @@
-//! The interactive terminal UI: when stderr is a terminal, sshproxy clears the screen,
-//! hides the cursor and keeps a four-line status bar pinned to the bottom, while the
-//! log scrolls in the area above it.
+//! Full-screen interactive dashboard. Logs are captured as bounded events instead of
+//! being streamed into the terminal; the dashboard is redrawn in place.
 //!
 //! The bar shows (top to bottom):
 //!
@@ -37,7 +36,9 @@ use log::Level;
 use crate::metrics::{Metrics, process_resident_memory_bytes};
 
 mod render;
-use render::{ActiveAlert, View, banner, render_bar, replay};
+use render::{ActiveAlert, View};
+#[cfg(test)]
+use render::{banner, render_bar, replay};
 
 pub const SLOGAN: &str = "One SSH link. Every connection, anywhere.";
 
@@ -52,7 +53,7 @@ const MIN_COLS: u16 = 40;
 const TICK: Duration = Duration::from_millis(500);
 const MAX_ALERTS: usize = 16;
 /// Log lines kept for repainting after a resize.
-const LOG_HISTORY: usize = 1000;
+const LOG_HISTORY: usize = 200;
 const GRAPH_LEN: usize = 12;
 /// How often (in ticks) the process memory is re-read.
 const RSS_EVERY_N_TICKS: u64 = 4;
@@ -170,13 +171,10 @@ impl Ui {
       bar_top: AtomicU16::new(0),
     });
     // Hide the cursor and clear the screen (not the scrollback).
-    emit("\x1b[?25l\x1b[2J\x1b[H");
+    emit("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
     {
       let mut term = lock(&ui.term);
       ui.apply_layout(&mut term, rows, cols);
-      let banner = banner();
-      record_log(&mut term, banner.as_bytes());
-      emit(&banner);
       ui.draw_bar(&mut term);
     }
     Some(ui)
@@ -215,21 +213,12 @@ impl Ui {
   fn apply_layout(&self, term: &mut Term, rows: u16, cols: u16) {
     // Clear the screen (not the scrollback) rather than trying to patch up whatever
     // the terminal did to the old layout.
-    let mut out = String::from("\x1b[2J\x1b[H");
     let bar = rows >= MIN_ROWS && cols >= MIN_COLS;
-    let log_rows = if bar { rows - BAR_LINES } else { rows };
-    if bar {
-      out.push_str(&format!("\x1b[1;{log_rows}r"));
-      self.bar_top.store(log_rows + 1, Ordering::Relaxed);
-    } else {
-      out.push_str("\x1b[r");
-      self.bar_top.store(0, Ordering::Relaxed);
-    }
-    out.push_str(&replay(&term.log, &term.pending, log_rows, cols));
+    self.bar_top.store(0, Ordering::Relaxed);
+    emit("\x1b[2J\x1b[H");
     term.rows = rows;
     term.cols = cols;
     term.bar = bar;
-    emit(&out);
   }
 
   fn view(&self, term: &Term) -> View {
@@ -264,16 +253,37 @@ impl Ui {
 
   /// Redraws the bar in place, leaving the cursor (and the log) exactly where it was.
   fn draw_bar(&self, term: &mut Term) {
-    if !term.bar || !self.active.load(Ordering::Relaxed) {
+    if !self.active.load(Ordering::Relaxed) {
       return;
     }
-    let lines = render_bar(&self.view(term), usize::from(term.cols).saturating_sub(1));
-    let top = self.bar_top.load(Ordering::Relaxed);
-    let mut out = String::from("\x1b7");
-    for (i, line) in lines.iter().enumerate() {
-      out.push_str(&format!("\x1b[{};1H{line}", top + i as u16));
+    let view = self.view(term);
+    let width = usize::from(term.cols).saturating_sub(1).max(40);
+    let mut out = String::from("\x1b[H\x1b[2J");
+    let title = format!(
+      "\x1b[1;96m sshproxy \x1b[0m\x1b[38;5;245mv{}  ·  {SLOGAN}\x1b[0m",
+      env!("CARGO_PKG_VERSION")
+    );
+    out.push_str(&title);
+    out.push_str("\r\n\r\n");
+    for line in render::render_dashboard(&view, width) {
+      out.push_str(&line);
+      out.push_str("\r\n");
     }
-    out.push_str("\x1b8");
+    out.push_str(
+      "\r\n\x1b[1;96m RECENT EVENTS \x1b[0m\x1b[38;5;245m(last 8 · logs are captured, not streamed)\x1b[0m\r\n",
+    );
+    let events: Vec<_> = term.log.iter().rev().take(8).collect();
+    if events.is_empty() {
+      out.push_str("\x1b[38;5;245m  Waiting for events…\x1b[0m\r\n");
+    }
+    for event in events.into_iter().rev() {
+      let clean = render::strip_ansi(event);
+      let clipped: String = clean.chars().take(width).collect();
+      out.push_str("  ");
+      out.push_str(&clipped);
+      out.push_str("\x1b[0m\r\n");
+    }
+    out.push_str("\r\n\x1b[38;5;245m  Ctrl+C to quit  ·  Detailed logs remain available in --log-file\x1b[0m\x1b[J");
     emit(&out);
   }
 
@@ -320,12 +330,7 @@ impl Ui {
       return;
     }
     record_log(&mut term, buf);
-    {
-      let mut err = io::stderr().lock();
-      let _ = err.write_all(buf);
-      let _ = err.flush();
-    }
-    if self.redraw.swap(false, Ordering::Relaxed) {
+    if self.redraw.swap(false, Ordering::Relaxed) || buf.contains(&b'\n') {
       self.draw_bar(&mut term);
     }
   }
@@ -336,17 +341,7 @@ impl Ui {
     if !self.active.swap(false, Ordering::SeqCst) {
       return;
     }
-    let top = self.bar_top.load(Ordering::Relaxed);
-    let mut out = String::new();
-    if top > 0 {
-      // Save the cursor (just after the last log line), clear the bar rows, reset the
-      // region (which homes the cursor), and put the cursor back.
-      out.push_str(&format!("\x1b7\x1b[{top};1H\x1b[J\x1b[r\x1b8"));
-    } else {
-      out.push_str("\x1b[r");
-    }
-    out.push_str("\x1b[0m\x1b[?25h");
-    emit(&out);
+    emit("\x1b[0m\x1b[?25h\x1b[?1049l\r\n");
   }
 }
 

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pure rendering functions for the terminal status bar. No terminal or shared state
 //! is touched here; inputs are immutable snapshots assembled by the parent UI module.
 
@@ -157,6 +158,93 @@ fn fit(text: &str, max: usize) -> (String, bool) {
     out.push('…');
   }
   (out, true)
+}
+
+pub(super) fn render_dashboard(v: &View, width: usize) -> Vec<String> {
+  let s = &v.snap;
+  let status = if s.ssh_up {
+    format!("\x1b[92m● ONLINE\x1b[0m  {}", v.info.ssh_target)
+  } else if s.ssh_sessions_total == 0 {
+    "\x1b[93m◌ CONNECTING\x1b[0m".to_owned()
+  } else {
+    "\x1b[91m● OFFLINE\x1b[0m".to_owned()
+  };
+  let mut lines = vec![
+    format!("  SSH LINK     {status}"),
+    format!(
+      "  SESSION      #{}  ·  reconnects {}  ·  uptime {}",
+      s.ssh_sessions_total,
+      s.ssh_sessions_total.saturating_sub(1),
+      secs(s.uptime)
+    ),
+    String::new(),
+    "  CONNECTIONS".to_owned(),
+    format!(
+      "  \x1b[1;96m{:>8}\x1b[0m active     \x1b[1m{:>8}\x1b[0m total     \x1b[91m{:>8}\x1b[0m failed",
+      s.http.active + s.socks5.active,
+      s.http.total + s.socks5.total,
+      s.http.failed + s.socks5.failed
+    ),
+    format!(
+      "  HTTP       {} active  ·  {} total  ·  {} failed  ·  {}",
+      s.http.active,
+      s.http.total,
+      s.http.failed,
+      v.info.http.as_deref().unwrap_or("disabled")
+    ),
+    format!(
+      "  SOCKS5     {} active  ·  {} total  ·  {} failed  ·  {}",
+      s.socks5.active,
+      s.socks5.total,
+      s.socks5.failed,
+      v.info.socks5.as_deref().unwrap_or("disabled")
+    ),
+    String::new(),
+    "  TRAFFIC".to_owned(),
+    format!(
+      "  \x1b[96m▲ UP\x1b[0m   {:>10}/s  {}",
+      bytes(v.tx_rate),
+      graph(&v.tx_graph)
+    ),
+    format!(
+      "  \x1b[96m▼ DOWN\x1b[0m {:>10}/s  {}",
+      bytes(v.rx_rate),
+      graph(&v.rx_graph)
+    ),
+    format!(
+      "  TOTAL      ↑ {}   ↓ {}",
+      bytes(s.tx_bytes as f64),
+      bytes(s.rx_bytes as f64)
+    ),
+    String::new(),
+    "  SSH CHANNELS".to_owned(),
+    format!(
+      "  Opening {}  ·  Closing {}  ·  Closed {}  ·  Errors {}  ·  Timeouts {}",
+      s.ssh_channel_open_in_flight,
+      s.ssh_channel_close_in_flight,
+      s.ssh_channel_close_completed,
+      s.ssh_channel_close_errors,
+      s.ssh_channel_close_timeouts
+    ),
+  ];
+  if let Some(rss) = v.rss {
+    lines.push(format!("  PROCESS     Memory {}", bytes(rss as f64)));
+  }
+  if let Some(alert) = &v.alert {
+    lines.insert(0, format!("  \x1b[93m{:?}\x1b[0m  {}", alert.level, alert.text));
+  }
+  lines
+    .into_iter()
+    .map(|line| {
+      let visible = strip_ansi(&line);
+      if visible.width() <= width {
+        line
+      } else {
+        let (cut, _) = fit(&visible, width);
+        cut
+      }
+    })
+    .collect()
 }
 
 pub(super) fn render_bar(v: &View, width: usize) -> [String; BAR_LINES as usize] {

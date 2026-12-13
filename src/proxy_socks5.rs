@@ -254,6 +254,10 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
       return;
     }
   };
+  log::info!(
+    "SOCKS5       {dst}  ·  SSH channel {}",
+    crate::log_throttle::human_duration(connect_started.elapsed())
+  );
   log::trace!(
     "trace={} #{conn_nr} socks5 tunnel established for {dst}; connect_elapsed={}",
     trace.id,

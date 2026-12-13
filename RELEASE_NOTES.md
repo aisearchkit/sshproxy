@@ -1,17 +1,19 @@
-# sshproxy 0.0.20 — Case-insensitive size units
+# sshproxy 0.0.21 — Full-screen terminal dashboard
 
-sshproxy 0.0.20 improves configuration compatibility by accepting lowercase as well as uppercase binary size suffixes.
+sshproxy 0.0.21 replaces the scrolling terminal log view with a live dashboard. It presents runtime state as a stable screen rather than continuously appending text.
 
-## Configuration compatibility
+## Dashboard
 
-- `K` and `k` both mean KiB; `M` and `m` both mean MiB; `G` and `g` both mean GiB.
-- Applies consistently to `buffer_size`, SSH `window_size`, and `max_packet_size`.
-- Existing uppercase configurations and plain byte counts retain their behavior.
-- Example: `window_size: 128k` is now valid and equivalent to `window_size: 128K`.
+- Full-screen, in-place display of SSH session state, reconnects, uptime, HTTP/SOCKS5 listener state, active/total/failed connection counts, throughput, byte totals, SSH channel lifecycle counters and process memory.
+- Bounded recent-event panel; logs are captured and rendered in place instead of scrolling the terminal. `--log-file` continues to preserve detailed logs, and `--no-ui` remains available for headless/systemd use.
+- Successful HTTP CONNECT, HTTP forward and SOCKS5 connections are surfaced with destination host/port and SSH channel setup duration.
+- The terminal alternate screen and cursor are restored on shutdown and panic.
 
 ## Validation
 
-- Regression tests cover both cases for each supported unit, plain byte counts, invalid suffixes and arithmetic overflow.
-- Full test, lint, formatting and release-build results are recorded with the release workflow.
+- `cargo test --all-targets --all-features`: 195 passed, 0 failed, 4 ignored.
+- Clippy with all targets/features and warnings denied: passed.
+- Locked optimized release build: passed.
+- Native runtime smoke, release checksum tooling tests and systemd deployment tests: passed.
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.19...v0.0.20
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.20...v0.0.21

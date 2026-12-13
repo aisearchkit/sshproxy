@@ -45,6 +45,10 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 - SIGINT/SIGTERM stop listeners and drain active connections for up to 30 seconds before forced shutdown.
 - SSH keepalives detect silent dead links; reconnect backoff prevents rapid reconnect storms. Optional `ssh.health` probes a stable private-network TCP endpoint through the SSH server, independently of the SSH keepalive. Three consecutive failures (configurable) mark the private path unavailable without reconnecting SSH; a successful probe restores the reachable state.
 
+## Interactive dashboard
+
+When started in an interactive terminal, sshproxy opens a full-screen live dashboard instead of streaming log lines. It shows SSH session health, listener and connection counts, throughput, traffic totals, SSH channel lifecycle counters, memory use, and a bounded recent-event list. Successful HTTP CONNECT, HTTP forward and SOCKS5 destinations are shown with their SSH channel setup duration. Use `--log-file` for persistent detailed logs or `--no-ui` for headless/systemd operation.
+
 ## Diagnostics
 
 CONNECT/SOCKS5 tunnels are opaque byte streams: sshproxy does not terminate TLS and cannot read TLS alerts or certificate errors. It records the first half-close direction, bytes transferred in both directions, elapsed time, SSH-session invalidation, and TCP reset/EOF errors. A short upstream-first close is called out as a possible cause of a client-side TLS `UNEXPECTED_EOF`, without falsely claiming which network hop caused it.
