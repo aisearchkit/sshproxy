@@ -140,7 +140,7 @@ impl Line {
 
 /// `text` cut to `max` columns, with `…` in place of what was dropped. The flag says
 /// whether anything was cut.
-fn fit(text: &str, max: usize) -> (String, bool) {
+pub(super) fn fit(text: &str, max: usize) -> (String, bool) {
   if text.width() <= max {
     return (text.to_owned(), false);
   }
@@ -180,55 +180,57 @@ pub(super) fn render_dashboard(v: &View, width: usize) -> Vec<String> {
     String::new(),
     "  CONNECTIONS".to_owned(),
     format!(
-      "  \x1b[1;96m{:>8}\x1b[0m active     \x1b[1m{:>8}\x1b[0m total     \x1b[91m{:>8}\x1b[0m failed",
-      s.http.active + s.socks5.active,
-      s.http.total + s.socks5.total,
-      s.http.failed + s.socks5.failed
+      "  {:<9} {:>8} {:>9} {:>9}   {}",
+      "PROTOCOL", "ACTIVE", "TOTAL", "FAILED", "LISTENER"
     ),
     format!(
-      "  HTTP       {} active  ·  {} total  ·  {} failed  ·  {}",
+      "  {:<9} {:>8} {:>9} {:>9}   {}",
+      "HTTP",
       s.http.active,
       s.http.total,
       s.http.failed,
       v.info.http.as_deref().unwrap_or("disabled")
     ),
     format!(
-      "  SOCKS5     {} active  ·  {} total  ·  {} failed  ·  {}",
+      "  {:<9} {:>8} {:>9} {:>9}   {}",
+      "SOCKS5",
       s.socks5.active,
       s.socks5.total,
       s.socks5.failed,
       v.info.socks5.as_deref().unwrap_or("disabled")
     ),
+    format!(
+      "  {:<9} {:>8} {:>9} {:>9}   {}",
+      "ALL",
+      s.http.active + s.socks5.active,
+      s.http.total + s.socks5.total,
+      s.http.failed + s.socks5.failed,
+      ""
+    ),
     String::new(),
     "  TRAFFIC".to_owned(),
+    format!("  {:<9} {:>12}/s  {}", "UPLOAD", bytes(v.tx_rate), graph(&v.tx_graph)),
+    format!("  {:<9} {:>12}/s  {}", "DOWNLOAD", bytes(v.rx_rate), graph(&v.rx_graph)),
     format!(
-      "  \x1b[96m▲ UP\x1b[0m   {:>10}/s  {}",
-      bytes(v.tx_rate),
-      graph(&v.tx_graph)
-    ),
-    format!(
-      "  \x1b[96m▼ DOWN\x1b[0m {:>10}/s  {}",
-      bytes(v.rx_rate),
-      graph(&v.rx_graph)
-    ),
-    format!(
-      "  TOTAL      ↑ {}   ↓ {}",
+      "  {:<9} ↑ {:>12}   ↓ {:>12}",
+      "TOTAL",
       bytes(s.tx_bytes as f64),
       bytes(s.rx_bytes as f64)
     ),
     String::new(),
     "  SSH CHANNELS".to_owned(),
     format!(
-      "  Opening {}  ·  Closing {}  ·  Closed {}  ·  Errors {}  ·  Timeouts {}",
-      s.ssh_channel_open_in_flight,
-      s.ssh_channel_close_in_flight,
-      s.ssh_channel_close_completed,
-      s.ssh_channel_close_errors,
-      s.ssh_channel_close_timeouts
+      "  {:<12} {:>10}  {:<12} {:>10}",
+      "OPENING", s.ssh_channel_open_in_flight, "CLOSING", s.ssh_channel_close_in_flight
     ),
+    format!(
+      "  {:<12} {:>10}  {:<12} {:>10}",
+      "CLOSED", s.ssh_channel_close_completed, "ERRORS", s.ssh_channel_close_errors
+    ),
+    format!("  {:<12} {:>10}", "TIMEOUTS", s.ssh_channel_close_timeouts),
   ];
   if let Some(rss) = v.rss {
-    lines.push(format!("  PROCESS     Memory {}", bytes(rss as f64)));
+    lines.push(format!("  {:<9} {}", "MEMORY", bytes(rss as f64)));
   }
   if let Some(alert) = &v.alert {
     lines.insert(0, format!("  \x1b[93m{:?}\x1b[0m  {}", alert.level, alert.text));

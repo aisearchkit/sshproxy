@@ -293,7 +293,7 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
   };
   let buffer_size = config.buffer_size;
   log::info!(
-    "HTTP CONNECT  {dst}  ·  SSH channel {}",
+    "CONNECT {dst} · {}",
     crate::log_throttle::human_duration(connect_started.elapsed())
   );
   log::trace!(

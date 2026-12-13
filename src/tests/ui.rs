@@ -181,3 +181,21 @@ fn banner_is_a_closed_box() {
   assert_eq!(widths.len(), 4);
   assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
 }
+
+#[test]
+fn dashboard_events_keep_clock_and_message_without_logger_prefix() {
+  let event = "[2026-12-13T11:10:01.130987+08:00 INFO  sshproxy::proxy_http] CONNECT skyeye.chinaunicom.cn:443 · 5ms";
+  assert_eq!(
+    compact_event(event),
+    "11:10:01  CONNECT skyeye.chinaunicom.cn:443 · 5ms"
+  );
+}
+
+#[test]
+fn dashboard_events_handle_plain_and_ansi_lines() {
+  assert_eq!(compact_event("  plain event  "), "plain event");
+  assert_eq!(
+    compact_event("\x1b[32m[2026-12-13T01:02:03.999+08:00 INFO app] connected\x1b[0m"),
+    "01:02:03  connected"
+  );
+}

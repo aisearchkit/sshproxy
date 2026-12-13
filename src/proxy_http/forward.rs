@@ -88,7 +88,7 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
   };
 
   log::info!(
-    "HTTP         {dst}  ·  SSH channel {}",
+    "HTTP {dst} · {}",
     crate::log_throttle::human_duration(connect_started.elapsed())
   );
   log::trace!(

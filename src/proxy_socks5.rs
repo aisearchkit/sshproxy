@@ -255,7 +255,7 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
     }
   };
   log::info!(
-    "SOCKS5       {dst}  ·  SSH channel {}",
+    "SOCKS5 {dst} · {}",
     crate::log_throttle::human_duration(connect_started.elapsed())
   );
   log::trace!(

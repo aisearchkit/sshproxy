@@ -33,6 +33,26 @@ use std::time::{Duration, Instant};
 
 use log::Level;
 
+/// Compact a formatted log record for the dashboard: keep clock time and message,
+/// but omit the verbose date, severity and module path already available in log files.
+fn compact_event(event: &str) -> String {
+  let clean = render::strip_ansi(event);
+  if let Some(end) = clean.find(']') {
+    let header = clean.get(1..end).unwrap_or_default();
+    let time = header
+      .split_whitespace()
+      .next()
+      .and_then(|stamp| stamp.split_once('T').map(|(_, clock)| clock))
+      .unwrap_or("");
+    let time = time.split(['.', '+', '-']).next().unwrap_or(time);
+    let message = clean.get(end + 1..).unwrap_or_default().trim();
+    if !time.is_empty() && !message.is_empty() {
+      return format!("{time}  {message}");
+    }
+  }
+  clean.trim().to_owned()
+}
+
 use crate::metrics::{Metrics, process_resident_memory_bytes};
 
 mod render;
@@ -277,8 +297,8 @@ impl Ui {
       out.push_str("\x1b[38;5;245m  Waiting for events…\x1b[0m\r\n");
     }
     for event in events.into_iter().rev() {
-      let clean = render::strip_ansi(event);
-      let clipped: String = clean.chars().take(width).collect();
+      let compact = compact_event(event);
+      let (clipped, _) = render::fit(&compact, width.saturating_sub(2));
       out.push_str("  ");
       out.push_str(&clipped);
       out.push_str("\x1b[0m\r\n");

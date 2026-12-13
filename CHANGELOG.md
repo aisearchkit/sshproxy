@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.22] — Compact dashboard events and aligned columns (2026-12-13)
+
+### Terminal dashboard
+
+- Align dashboard metric columns with fixed-width fields so changing counter values do not shift adjacent columns.
+- Compact recent connection events to show clock time, protocol, destination and SSH channel setup duration without repeating the full date, logger severity and module path.
+- Preserve full-detail records in `--log-file`; only the on-screen event presentation is shortened.
+
+### Validation
+
+- Formatting, all-target/all-feature tests, Clippy with warnings denied, locked release build and native runtime smoke.
+
 ## [0.0.20] — Case-insensitive size units (2026-12-11)
 
 ### Configuration compatibility
