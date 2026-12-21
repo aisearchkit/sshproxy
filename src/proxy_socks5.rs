@@ -266,7 +266,12 @@ async fn handle_request<C: Connector + Sync + Send + 'static>(
   let mut conn = pin!(conn);
   let buffer_size = config.buffer_size;
   let started = Instant::now();
-  match crate::tunnel::copy_bidirectional_cancelable(&mut stream, &mut conn, buffer_size, &force_cancel).await {
+  match crate::trace::scope(
+    trace,
+    crate::tunnel::copy_bidirectional_cancelable(&mut stream, &mut conn, buffer_size, &force_cancel),
+  )
+  .await
+  {
     Ok(Some(stats)) => reporter.tunnel_completed(
       "socks5",
       conn_nr,

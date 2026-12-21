@@ -185,6 +185,7 @@ where
 {
   let mut buffer = vec![0; buffer_size];
   let mut copied = 0_u64;
+  let trace_id = crate::trace::current().map_or(0, |trace| trace.id);
   loop {
     let n = reader.read(&mut buffer).await.map_err(|source| {
       timeline.record(TimelineEvent::IoErrorObserved);
@@ -219,6 +220,16 @@ where
           operation: IoOperation::Write,
         });
       }
+      let capture_direction = match direction {
+        Direction::ClientToUpstream => crate::capture::Direction::ClientToUpstream,
+        Direction::UpstreamToClient => crate::capture::Direction::UpstreamToClient,
+      };
+      crate::capture::record(
+        trace_id,
+        capture_direction,
+        copied as u32,
+        &buffer[offset..offset + written],
+      );
       offset += written;
       copied = copied.saturating_add(written as u64);
       byte_count.fetch_add(written as u64, Ordering::Relaxed);

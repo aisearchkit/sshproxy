@@ -89,6 +89,7 @@ terminal_size = "0.4"
 
 # Display width of text (CJK, symbols) when fitting status bar lines to the terminal
 unicode-width = "0.2"
+libc = "0.2"
 tracing-appender = "0.2.5"
 
 [target.'cfg(windows)'.dependencies]

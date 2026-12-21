@@ -47,7 +47,15 @@ Then configure applications to use `http://127.0.0.1:2080` or `socks5://127.0.0.
 
 ## Interactive dashboard
 
-When started in an interactive terminal, sshproxy opens a full-screen live dashboard instead of streaming log lines. It shows SSH session health, listener and connection counts, throughput, traffic totals, SSH channel lifecycle counters, memory use, and a bounded recent-event list. Successful HTTP CONNECT, HTTP forward and SOCKS5 destinations are shown with their SSH channel setup duration. Use `--log-file` for persistent detailed logs or `--no-ui` for headless/systemd operation.
+When started in an interactive terminal, sshproxy opens a full-screen live dashboard instead of streaming log lines. It shows SSH session health, listener and connection counts, throughput, traffic totals, SSH channel lifecycle counters, memory use, and a bounded recent-event list. Successful HTTP CONNECT, HTTP forward and SOCKS5 destinations are shown with their SSH channel setup duration.
+
+Dashboard shortcuts (Unix interactive terminals):
+
+- `D` toggles temporary DEBUG logging; toggling it off restores the configured default log level, and the shortcut state is never persisted.
+- `P` starts/stops a full bidirectional payload capture for HTTP forward, HTTP CONNECT and SOCKS5 tunnels. Captures are standard Ethernet/IPv4/TCP PCAP files that can be opened in Wireshark; stream endpoints are synthetic and the capture represents bytes observed at the proxy tunnel boundary, not physical-network frames.
+- Captures are written to the system temporary directory as `sshproxy-capture-<timestamp>.pcap`, stop at 256 MiB, and remain available after stopping. The dashboard shows the active filename and size.
+
+Use `--log-file` for persistent detailed logs or `--no-ui` for headless/systemd operation.
 
 ## Diagnostics
 

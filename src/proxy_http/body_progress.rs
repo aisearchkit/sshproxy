@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -57,26 +57,65 @@ impl RequestProgress {
 pub(super) struct FlushSignalIo<T> {
   inner: Pin<Box<T>>,
   progress: Arc<RequestProgress>,
+  trace_id: u64,
+  tx_sequence: AtomicU32,
+  rx_sequence: AtomicU32,
 }
 
 impl<T> FlushSignalIo<T> {
-  pub(super) fn new(inner: T, progress: Arc<RequestProgress>) -> Self {
+  pub(super) fn new(inner: T, progress: Arc<RequestProgress>, trace_id: u64) -> Self {
     Self {
       inner: Box::pin(inner),
       progress,
+      trace_id,
+      tx_sequence: AtomicU32::new(0),
+      rx_sequence: AtomicU32::new(0),
     }
   }
 }
 
 impl<T: AsyncRead> AsyncRead for FlushSignalIo<T> {
   fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-    self.get_mut().inner.as_mut().poll_read(cx, buf)
+    let this = self.get_mut();
+    let before = buf.filled().len();
+    match this.inner.as_mut().poll_read(cx, buf) {
+      Poll::Ready(Ok(())) => {
+        let filled = buf.filled();
+        let payload = &filled[before..];
+        if !payload.is_empty() {
+          let sequence = this.rx_sequence.fetch_add(payload.len() as u32, Ordering::Relaxed);
+          crate::capture::record(
+            this.trace_id,
+            crate::capture::Direction::UpstreamToClient,
+            sequence,
+            payload,
+          );
+        }
+        Poll::Ready(Ok(()))
+      }
+      other => other,
+    }
   }
 }
 
 impl<T: AsyncWrite> AsyncWrite for FlushSignalIo<T> {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    self.get_mut().inner.as_mut().poll_write(cx, buf)
+    let this = self.get_mut();
+    match this.inner.as_mut().poll_write(cx, buf) {
+      Poll::Ready(Ok(written)) => {
+        if written > 0 {
+          let sequence = this.tx_sequence.fetch_add(written as u32, Ordering::Relaxed);
+          crate::capture::record(
+            this.trace_id,
+            crate::capture::Direction::ClientToUpstream,
+            sequence,
+            &buf[..written],
+          );
+        }
+        Poll::Ready(Ok(written))
+      }
+      other => other,
+    }
   }
 
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

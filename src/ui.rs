@@ -134,6 +134,8 @@ pub struct Ui {
   /// the panic happened while `term` was held.
   active: AtomicBool,
   bar_top: AtomicU16,
+  debug_enabled: AtomicBool,
+  default_log_level: log::LevelFilter,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -189,6 +191,12 @@ impl Ui {
       redraw: AtomicBool::new(false),
       active: AtomicBool::new(true),
       bar_top: AtomicU16::new(0),
+      debug_enabled: AtomicBool::new(false),
+      default_log_level: if std::env::var_os("RUST_LOG").is_some() {
+        log::LevelFilter::Trace
+      } else {
+        log::LevelFilter::Info
+      },
     });
     // Hide the cursor and clear the screen (not the scrollback).
     emit("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
@@ -197,12 +205,42 @@ impl Ui {
       ui.apply_layout(&mut term, rows, cols);
       ui.draw_bar(&mut term);
     }
+    start_keyboard(ui.clone());
     Some(ui)
   }
 
   pub fn set_info(&self, info: Info) {
     *lock(&self.info) = info;
     self.redraw.store(true, Ordering::Relaxed);
+  }
+
+  fn toggle_debug(&self) {
+    let enabled = !self.debug_enabled.load(Ordering::Relaxed);
+    self.debug_enabled.store(enabled, Ordering::Relaxed);
+    log::set_max_level(if enabled {
+      log::LevelFilter::Debug
+    } else {
+      self.default_log_level
+    });
+    self.push_alert(
+      Level::Info,
+      if enabled {
+        "Debug logging enabled"
+      } else {
+        "Debug logging disabled"
+      },
+    );
+  }
+
+  fn toggle_capture(&self) {
+    if let Some(path) = crate::capture::stop() {
+      self.push_alert(Level::Info, &format!("Capture saved: {}", path.display()));
+    } else {
+      match crate::capture::start() {
+        Ok(path) => self.push_alert(Level::Info, &format!("Capture started: {}", path.display())),
+        Err(error) => self.push_alert(Level::Error, &format!("Cannot start capture: {error}")),
+      }
+    }
   }
 
   /// Records a warning/error to show in the bar for `ALERT_TTL`.
@@ -269,6 +307,11 @@ impl Ui {
       tx_graph: term.rates.tx_graph.iter().copied().collect(),
       rx_graph: term.rates.rx_graph.iter().copied().collect(),
       rss: term.rates.rss,
+      debug_enabled: self.debug_enabled.load(Ordering::Relaxed),
+      capture_status: crate::capture::status().map(|(path, bytes, stopped)| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        format!("{} {}", name, render::bytes(bytes as f64)) + if stopped { " LIMIT" } else { "" }
+      }),
     }
   }
 
@@ -380,6 +423,7 @@ impl Ui {
     if !self.active.swap(false, Ordering::SeqCst) {
       return;
     }
+    let _ = crate::capture::stop();
     emit("\x1b[0m\x1b[?25h\x1b[?1049l\r\n");
   }
 }
@@ -439,6 +483,52 @@ impl Drop for UiGuard {
     self.0.restore();
   }
 }
+
+/// Reads single-key shortcuts without requiring Enter. The raw terminal mode is
+/// restored as soon as the UI exits; Ctrl+C remains handled by the terminal driver.
+#[cfg(unix)]
+fn start_keyboard(ui: Arc<Ui>) {
+  use std::os::fd::AsRawFd;
+  if !io::stdin().is_terminal() {
+    return;
+  }
+  let stdin = io::stdin();
+  let fd = stdin.as_raw_fd();
+  let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+  if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+    return;
+  }
+  let mut raw = original;
+  raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+  raw.c_cc[libc::VMIN] = 0;
+  raw.c_cc[libc::VTIME] = 1;
+  if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+    return;
+  }
+  let spawn = std::thread::Builder::new()
+    .name("sshproxy-ui-keys".to_owned())
+    .spawn(move || {
+      let mut byte = 0_u8;
+      while ui.active.load(Ordering::Relaxed) {
+        let read = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if read <= 0 {
+          continue;
+        }
+        match byte.to_ascii_lowercase() {
+          b'd' => ui.toggle_debug(),
+          b'p' => ui.toggle_capture(),
+          _ => {}
+        }
+      }
+      unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
+    });
+  if spawn.is_err() {
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
+  }
+}
+
+#[cfg(not(unix))]
+fn start_keyboard(_ui: Arc<Ui>) {}
 
 /// Redraws the bar until the process ends.
 pub async fn run_ticker(ui: Arc<Ui>) {

@@ -42,6 +42,8 @@ fn view() -> View {
     tx_graph: vec![0.0, 1.0, 2.0, 3.0],
     rx_graph: vec![0.0; 4],
     rss: Some(20 * 1024 * 1024),
+    debug_enabled: false,
+    capture_status: None,
   }
 }
 
@@ -148,6 +150,8 @@ fn alert_text_is_flattened_to_one_clean_line() {
     redraw: AtomicBool::new(false),
     active: AtomicBool::new(false),
     bar_top: AtomicU16::new(0),
+    debug_enabled: AtomicBool::new(false),
+    default_log_level: log::LevelFilter::Info,
   };
   ui.push_alert(Level::Warn, "first\x1b[31m line\nsecond line");
   let alerts = ui.alerts.lock().unwrap();

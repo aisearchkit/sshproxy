@@ -1,4 +1,5 @@
 mod async_close;
+mod capture;
 mod cli;
 mod config;
 mod connect_log;
@@ -308,7 +309,7 @@ async fn main_with_result() -> Result<(), ExitCode> {
   let _ui_guard = ui.clone().map(ui::UiGuard::new);
 
   let mut logger_builder = env_logger::builder();
-  logger_builder.filter_level(log::LevelFilter::Info).parse_default_env();
+  logger_builder.filter_level(log::LevelFilter::Trace).parse_default_env();
   // Keep the guard alive for the entire proxy lifetime; dropping it drains the
   // bounded background writer and joins its worker thread.
   let (file_writer, _log_file_guard): (Option<tracing_appender::non_blocking::NonBlocking>, Option<WorkerGuard>) =
@@ -389,6 +390,12 @@ async fn main_with_result() -> Result<(), ExitCode> {
     });
   }
   logger_builder.init();
+  // Keep the logger capable of emitting diagnostics, but default to INFO until D is pressed.
+  log::set_max_level(if std::env::var_os("RUST_LOG").is_some() {
+    log::LevelFilter::Trace
+  } else {
+    log::LevelFilter::Info
+  });
 
   if let Some(listener) = &http_listener {
     log::info!(

@@ -322,8 +322,11 @@ async fn handle_connect<C: Connector + Sync + Send + 'static>(
         let mut conn = pin!(conn);
         let mut upgraded = TokioIo::new(upgraded);
         let started = Instant::now();
-        let copy_result =
-          crate::tunnel::copy_bidirectional_cancelable(&mut upgraded, &mut conn, buffer_size, &tunnel_cancel).await;
+        let copy_result = crate::trace::scope(
+          trace,
+          crate::tunnel::copy_bidirectional_cancelable(&mut upgraded, &mut conn, buffer_size, &tunnel_cancel),
+        )
+        .await;
         if copy_result.is_ok() && copy_result.as_ref().is_ok_and(Option::is_none) {
           log::info!(
             "trace={} #{conn_nr}: cancelling HTTP CONNECT tunnel during forced shutdown",

@@ -98,7 +98,7 @@ pub(super) async fn forward_plain_request<C: Connector + Sync + Send + 'static>(
   );
   let (body_done_tx, mut body_done_rx) = oneshot::channel();
   let progress = Arc::new(RequestProgress::new(body_done_tx));
-  let io = TokioIo::new(FlushSignalIo::new(conn, progress.clone()));
+  let io = TokioIo::new(FlushSignalIo::new(conn, progress.clone(), trace.id));
   // Hyper's client handshake only constructs its local sender/connection pair; it
   // performs no network I/O. The actual upstream request write is bounded below by
   // request_send_timeout, so do not expose a misleading "upstream handshake" timer.

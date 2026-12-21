@@ -91,6 +91,8 @@ pub(super) struct View {
   pub(super) tx_graph: Vec<f64>,
   pub(super) rx_graph: Vec<f64>,
   pub(super) rss: Option<u64>,
+  pub(super) debug_enabled: bool,
+  pub(super) capture_status: Option<String>,
 }
 
 /// One bar line: styled segments laid out left to right and cut to the width.
@@ -209,22 +211,29 @@ pub(super) fn render_bar(v: &View, width: usize) -> [String; BAR_LINES as usize]
 }
 
 fn alert_line(v: &View) -> Line {
-  match &v.alert {
-    Some(a) => {
-      let (base, label) = match a.level {
-        Level::Error => (ALERT_ERROR, "ERROR"),
-        _ => (ALERT_WARN, "WARN"),
-      };
-      let mut line = Line::new(base);
-      let mut head = format!(" {label} {}s", a.remaining.as_secs() + 1);
-      if v.more_alerts > 0 {
-        head.push_str(&format!(" +{}", v.more_alerts));
-      }
-      line.push(BOLD, head).push("", " │ ").push("", a.text.clone());
-      line
-    }
-    None => Line::new(BASE),
+  let mut line = Line::new(BASE);
+  line.push(
+    if v.debug_enabled { YELLOW } else { DIM },
+    if v.debug_enabled { " DEBUG ON " } else { " DEBUG OFF " },
+  );
+  if let Some(capture) = &v.capture_status {
+    line.sep().push(GREEN, " PCAP ").push("", capture.clone());
+  } else {
+    line.sep().push(DIM, " PCAP OFF");
   }
+  if let Some(a) = &v.alert {
+    let (base, label) = match a.level {
+      Level::Error => (ALERT_ERROR, "ERROR"),
+      Level::Warn => (ALERT_WARN, "WARN"),
+      _ => (BASE, "INFO"),
+    };
+    let mut head = format!(" {label} {}s", a.remaining.as_secs() + 1);
+    if v.more_alerts > 0 {
+      head.push_str(&format!(" +{}", v.more_alerts));
+    }
+    line.push(base, head).push("", " │ ").push("", a.text.clone());
+  }
+  line
 }
 
 fn secs(d: Duration) -> String {
