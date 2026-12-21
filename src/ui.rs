@@ -215,6 +215,13 @@ impl Ui {
   }
 
   fn toggle_debug(&self) {
+    if std::env::var_os("RUST_LOG").is_some() {
+      self.push_alert(
+        Level::Warn,
+        "RUST_LOG is set; its filter takes precedence over the D shortcut",
+      );
+      return;
+    }
     let enabled = !self.debug_enabled.load(Ordering::Relaxed);
     self.debug_enabled.store(enabled, Ordering::Relaxed);
     log::set_max_level(if enabled {
@@ -233,13 +240,21 @@ impl Ui {
   }
 
   fn toggle_capture(&self) {
-    if let Some(path) = crate::capture::stop() {
-      self.push_alert(Level::Info, &format!("Capture saved: {}", path.display()));
-    } else {
-      match crate::capture::start() {
+    match crate::capture::stop() {
+      Ok(Some((path, None))) => self.push_alert(Level::Info, &format!("Capture saved: {}", path.display())),
+      Ok(Some((path, Some(crate::capture::StopReason::SizeLimit)))) => self.push_alert(
+        Level::Warn,
+        &format!("Capture reached 256 MiB; partial capture saved: {}", path.display()),
+      ),
+      Ok(Some((path, Some(crate::capture::StopReason::WriteError)))) => self.push_alert(
+        Level::Error,
+        &format!("Capture stopped after a write error; partial file: {}", path.display()),
+      ),
+      Err(error) => self.push_alert(Level::Error, &format!("Cannot finalize capture: {error}")),
+      Ok(None) => match crate::capture::start() {
         Ok(path) => self.push_alert(Level::Info, &format!("Capture started: {}", path.display())),
         Err(error) => self.push_alert(Level::Error, &format!("Cannot start capture: {error}")),
-      }
+      },
     }
   }
 
@@ -308,9 +323,14 @@ impl Ui {
       rx_graph: term.rates.rx_graph.iter().copied().collect(),
       rss: term.rates.rss,
       debug_enabled: self.debug_enabled.load(Ordering::Relaxed),
-      capture_status: crate::capture::status().map(|(path, bytes, stopped)| {
+      capture_status: crate::capture::status().map(|(path, bytes, reason)| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        format!("{} {}", name, render::bytes(bytes as f64)) + if stopped { " LIMIT" } else { "" }
+        let suffix = match reason {
+          Some(crate::capture::StopReason::SizeLimit) => " LIMIT",
+          Some(crate::capture::StopReason::WriteError) => " WRITE ERROR",
+          None => "",
+        };
+        format!("{} {}{suffix}", name, render::bytes(bytes as f64))
       }),
     }
   }
@@ -423,7 +443,9 @@ impl Ui {
     if !self.active.swap(false, Ordering::SeqCst) {
       return;
     }
-    let _ = crate::capture::stop();
+    if let Err(error) = crate::capture::stop() {
+      eprintln!("Failed to finalize packet capture: {error}");
+    }
     emit("\x1b[0m\x1b[?25h\x1b[?1049l\r\n");
   }
 }

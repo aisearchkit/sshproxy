@@ -4,8 +4,8 @@
 //! format. Each proxy trace gets a stable synthetic TCP 4-tuple, allowing Wireshark
 //! to reassemble the two byte streams without changing the forwarded payload.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -14,21 +14,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
 const LINKTYPE_ETHERNET: u32 = 1;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Direction {
   ClientToUpstream,
   UpstreamToClient,
 }
 
 struct Capture {
-  file: File,
+  file: BufWriter<std::fs::File>,
   path: PathBuf,
   bytes: u64,
-  stopped_at_limit: bool,
+  stop_reason: Option<StopReason>,
 }
 
 static CAPTURE: OnceLock<Mutex<Option<Capture>>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+  SizeLimit,
+  WriteError,
+}
 
 fn state() -> &'static Mutex<Option<Capture>> {
   CAPTURE.get_or_init(|| Mutex::new(None))
@@ -62,21 +68,33 @@ fn timestamp() -> (u32, u32) {
   )
 }
 
+fn flow_endpoint(trace_id: u64) -> ([u8; 4], u16) {
+  // Give each request a stable synthetic source address/port pair. Using only
+  // trace_id % 20,000 reused TCP 4-tuples in longer captures and merged unrelated
+  // connections in Wireshark. This mapping is collision-free for 2^38 trace IDs.
+  let host = 1 + (trace_id / 16_384 % 0x0100_0000) as u32;
+  let ip = [10, (host >> 16) as u8, (host >> 8) as u8, host as u8];
+  let port = 49_152 + (trace_id % 16_384) as u16;
+  (ip, port)
+}
+
 fn packet(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]) -> Vec<u8> {
+  let (client_ip, client_port) = flow_endpoint(trace_id);
+  let upstream_ip = [192, 0, 2, 1];
   let (source_ip, destination_ip, source_port, destination_port, source_mac, destination_mac) = match direction {
     Direction::ClientToUpstream => (
-      [10, 0, 0, 1],
-      [10, 0, 0, 2],
-      20_000 + (trace_id % 20_000) as u16,
+      client_ip,
+      upstream_ip,
+      client_port,
       443,
       [0x02, 0, 0, 0, 0, 1],
       [0x02, 0, 0, 0, 0, 2],
     ),
     Direction::UpstreamToClient => (
-      [10, 0, 0, 2],
-      [10, 0, 0, 1],
+      upstream_ip,
+      client_ip,
       443,
-      20_000 + (trace_id % 20_000) as u16,
+      client_port,
       [0x02, 0, 0, 0, 0, 2],
       [0x02, 0, 0, 0, 0, 1],
     ),
@@ -117,7 +135,7 @@ fn packet(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]) ->
   frame
 }
 
-fn write_pcap_header(file: &mut File) -> io::Result<()> {
+fn write_pcap_header(file: &mut impl Write) -> io::Result<()> {
   file.write_all(&0xa1b2c3d4_u32.to_le_bytes())?;
   file.write_all(&2_u16.to_le_bytes())?;
   file.write_all(&4_u16.to_le_bytes())?;
@@ -137,30 +155,42 @@ pub fn start() -> io::Result<PathBuf> {
     .unwrap_or_default()
     .as_millis();
   let path = std::env::temp_dir().join(format!("sshproxy-capture-{stamp}.pcap"));
-  let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
-  write_pcap_header(&mut file)?;
+  let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+  let mut file = BufWriter::new(file);
+  if let Err(error) = write_pcap_header(&mut file) {
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+    return Err(error);
+  }
   *active = Some(Capture {
     file,
     path: path.clone(),
     bytes: 24,
-    stopped_at_limit: false,
+    stop_reason: None,
   });
   ENABLED.store(true, Ordering::Release);
   Ok(path)
 }
 
-pub fn stop() -> Option<PathBuf> {
+pub fn stop() -> io::Result<Option<(PathBuf, Option<StopReason>)>> {
   let mut active = lock();
-  let capture = active.take()?;
+  let Some(mut capture) = active.take() else {
+    return Ok(None);
+  };
   ENABLED.store(false, Ordering::Release);
-  let _ = capture.file.sync_all();
-  Some(capture.path)
+  if let Err(error) = capture.file.flush().and_then(|()| capture.file.get_ref().sync_all()) {
+    return Err(io::Error::new(
+      error.kind(),
+      format!("failed to flush/sync capture {}: {error}", capture.path.display()),
+    ));
+  }
+  Ok(Some((capture.path, capture.stop_reason)))
 }
 
-pub fn status() -> Option<(PathBuf, u64, bool)> {
+pub fn status() -> Option<(PathBuf, u64, Option<StopReason>)> {
   lock()
     .as_ref()
-    .map(|capture| (capture.path.clone(), capture.bytes, capture.stopped_at_limit))
+    .map(|capture| (capture.path.clone(), capture.bytes, capture.stop_reason))
 }
 
 pub fn record(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]) {
@@ -169,7 +199,7 @@ pub fn record(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]
   }
   let mut active = lock();
   let Some(capture) = active.as_mut() else { return };
-  if capture.stopped_at_limit {
+  if capture.stop_reason.is_some() {
     return;
   }
   // IPv4's total-length field limits each synthetic packet to 65,535 bytes.
@@ -178,7 +208,8 @@ pub fn record(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]
     let frame = packet(trace_id, direction, seq, chunk);
     let record_size = 16_u64 + frame.len() as u64;
     if capture.bytes.saturating_add(record_size) > MAX_CAPTURE_BYTES {
-      capture.stopped_at_limit = true;
+      capture.stop_reason = Some(StopReason::SizeLimit);
+      ENABLED.store(false, Ordering::Release);
       break;
     }
     let (seconds, micros) = timestamp();
@@ -193,7 +224,8 @@ pub fn record(trace_id: u64, direction: Direction, sequence: u32, payload: &[u8]
     if result.is_ok() {
       capture.bytes += record_size;
     } else {
-      capture.stopped_at_limit = true;
+      capture.stop_reason = Some(StopReason::WriteError);
+      ENABLED.store(false, Ordering::Release);
       break;
     }
   }
@@ -220,11 +252,31 @@ mod tests {
   }
 
   #[test]
+  fn distinct_trace_ids_get_distinct_tcp_four_tuples() {
+    let first = packet(1, Direction::ClientToUpstream, 0, b"a");
+    let second = packet(20_001, Direction::ClientToUpstream, 0, b"b");
+    assert_ne!(&first[26..34], &second[26..34]);
+  }
+
+  #[test]
+  fn synthetic_packet_has_valid_tcp_checksum_in_both_directions() {
+    for direction in [Direction::ClientToUpstream, Direction::UpstreamToClient] {
+      let frame = packet(42, direction, 7, b"hello");
+      let mut pseudo = Vec::new();
+      pseudo.extend_from_slice(&frame[26..34]);
+      pseudo.extend_from_slice(&[0, 6]);
+      pseudo.extend_from_slice(&((frame.len() - 34) as u16).to_be_bytes());
+      pseudo.extend_from_slice(&frame[34..]);
+      assert_eq!(checksum(&pseudo), 0, "invalid TCP checksum for {direction:?}");
+    }
+  }
+
+  #[test]
   fn capture_file_contains_classic_pcap_header_and_payload_record() {
     let path = start().expect("start capture");
     record(77, Direction::ClientToUpstream, 0, b"capture-test");
     record(77, Direction::UpstreamToClient, 0, b"response");
-    assert_eq!(stop(), Some(path.clone()));
+    assert_eq!(stop().expect("stop capture"), Some((path.clone(), None)));
     let bytes = std::fs::read(&path).expect("read pcap");
     assert_eq!(&bytes[..4], &[0xd4, 0xc3, 0xb2, 0xa1]);
     assert_eq!(&bytes[24 + 16 + 54..24 + 16 + 54 + 12], b"capture-test");

@@ -51,9 +51,9 @@ When started in an interactive terminal, sshproxy opens a full-screen live dashb
 
 Dashboard shortcuts (Unix interactive terminals):
 
-- `D` toggles temporary DEBUG logging; toggling it off restores the configured default log level, and the shortcut state is never persisted.
+- `D` toggles temporary DEBUG logging when `RUST_LOG` is not set; an explicit `RUST_LOG` filter remains authoritative and the dashboard explains why the shortcut is inactive. Toggling DEBUG off restores the default INFO level, and the shortcut state is never persisted.
 - `P` starts/stops a full bidirectional payload capture for HTTP forward, HTTP CONNECT and SOCKS5 tunnels. Captures are standard Ethernet/IPv4/TCP PCAP files that can be opened in Wireshark; stream endpoints are synthetic and the capture represents bytes observed at the proxy tunnel boundary, not physical-network frames.
-- Captures are written to the system temporary directory as `sshproxy-capture-<timestamp>.pcap`, stop at 256 MiB, and remain available after stopping. The dashboard shows the active filename and size.
+- Captures are written to the system temporary directory as `sshproxy-capture-<timestamp>.pcap`, stop at 256 MiB, and remain available after stopping. The dashboard shows the active filename and size. Each trace gets a distinct synthetic TCP endpoint so longer captures do not merge unrelated requests; payload writes are buffered and flushed/synced when capture stops. Capturing adds disk I/O overhead and should be enabled only while investigating an issue.
 
 Use `--log-file` for persistent detailed logs or `--no-ui` for headless/systemd operation.
 

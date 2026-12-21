@@ -1,12 +1,14 @@
-# sshproxy 0.0.22 — Aligned dashboard and compact events
+# sshproxy 0.0.23 — Reliable interactive diagnostics
 
-This release polishes the full-screen terminal dashboard.
+This release hardens the terminal debugging and packet-capture workflow.
 
-## Dashboard
+## Dashboard diagnostics
 
-- Align connection, traffic and SSH channel metric columns with fixed-width fields.
-- Render recent connection events as concise, readable rows with clock time, protocol, destination and SSH channel setup duration.
-- Keep detailed timestamped logs unchanged in `--log-file`; only the dashboard presentation is compacted.
+- `D` toggles temporary DEBUG logging when `RUST_LOG` is not explicitly configured. Explicit environment filters remain authoritative.
+- `P` starts/stops full bidirectional payload capture for HTTP Forward, HTTP CONNECT and SOCKS5 tunnels.
+- PCAP records use stable, per-trace synthetic TCP endpoints to keep unrelated requests separate in Wireshark, with valid IPv4/TCP checksums.
+- Buffered capture writes are flushed and synced when stopped; size-limit and write-error states are distinguished, and finalization failures are reported.
+- Capture files remain in the system temporary directory and are limited to 256 MiB.
 
 ## Validation
 
@@ -15,4 +17,4 @@ This release polishes the full-screen terminal dashboard.
 - `cargo clippy --all-targets --all-features --locked -- -D warnings`
 - Locked optimized release build and native runtime smoke
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.21...v0.0.22
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.22...v0.0.23

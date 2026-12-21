@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.0.23] — Reliable interactive diagnostics and release hardening (2026-12-21)
+
+### Debugging and packet capture
+
+- Keep the `D` shortcut scoped to temporary DEBUG logging when `RUST_LOG` is unset; an explicit environment filter remains authoritative and is explained in the dashboard instead of implying that DEBUG was enabled.
+- Buffer PCAP writes to reduce per-packet disk I/O on proxy runtime tasks, and flush plus sync the file when capture stops. Report finalization failures rather than claiming a failed sync was saved.
+- Remove a partially created capture file if writing its PCAP global header fails, and distinguish size-limit stops from write failures in the dashboard.
+- Allocate a stable synthetic source IP/port pair per trace ID, avoiding the previous 20,000-port modulo collision that could merge unrelated TCP streams in long captures.
+- Add regression tests for distinct TCP flow identities and valid IPv4/TCP checksums.
+
+### Validation
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets --all-features --locked`
+- `cargo clippy --all-targets --all-features --locked -- -D warnings`
+- Locked optimized release build and native runtime smoke
+
 ## [0.0.22] — Compact dashboard events and aligned columns (2026-12-13)
 
 ### Terminal dashboard
