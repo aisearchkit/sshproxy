@@ -12,13 +12,12 @@
 //!
 //! How it works, so it can be changed without surprises:
 //!
-//! - The log region is a terminal *scroll region* (`DECSTBM`) covering every row but
-//!   the last `BAR_LINES`. Log lines are written where the cursor is, inside the
-//!   region, and the terminal scrolls only that region. The bar is drawn with
-//!   save-cursor / absolute-move / restore-cursor, so it never disturbs the log.
+//! - The dashboard and status area are painted with absolute row positioning. Each
+//!   frame updates individual rows and clears only their trailing cells; the full
+//!   screen is cleared only at startup or after a terminal resize.
 //! - Everything that touches the terminal goes through one mutex (`Ui::term`): log
-//!   lines arrive via `UiWriter` (env_logger's output target) and the bar is redrawn
-//!   by `run_ticker` twice a second -- and immediately when a warning/error arrives.
+//!   lines arrive via `UiWriter` (env_logger's output target) and the dashboard is
+//!   refreshed by `run_ticker` twice a second -- and immediately for new log events.
 //! - Terminal state is restored (scroll region reset, cursor shown, bar erased) by
 //!   `UiGuard` on a normal exit, by `wait_for_shutdown` + the guard on Ctrl+C/SIGTERM,
 //!   and by a panic hook for crashes.
@@ -58,9 +57,7 @@ use crate::metrics::{Metrics, process_resident_memory_bytes};
 mod render;
 use render::{ActiveAlert, View};
 #[cfg(test)]
-use render::{banner, render_bar, replay};
-
-pub const SLOGAN: &str = "One SSH link. Every connection, anywhere.";
+use render::{render_bar, replay};
 
 /// How long a warning/error stays in the status bar.
 pub const ALERT_TTL: Duration = Duration::from_secs(30);
@@ -121,6 +118,8 @@ struct Term {
   log: VecDeque<String>,
   /// Output of the current, not yet newline-terminated line.
   pending: String,
+  /// Number of dashboard rows painted on the previous frame, used to erase stale rows.
+  drawn_top_rows: usize,
 }
 
 pub struct Ui {
@@ -183,6 +182,7 @@ impl Ui {
         },
         log: VecDeque::new(),
         pending: String::new(),
+        drawn_top_rows: 0,
       }),
       alerts: Mutex::new(Vec::new()),
       info: Mutex::new(Info::default()),
@@ -228,8 +228,8 @@ impl Ui {
     self.redraw.store(true, Ordering::Relaxed);
   }
 
-  /// Sets up the scroll region and bar geometry for a `rows` x `cols` terminal and
-  /// repaints the log area from the saved history.
+  /// Updates geometry for a `rows` x `cols` terminal. A resize is the only time
+  /// after startup that the complete screen is cleared.
   fn apply_layout(&self, term: &mut Term, rows: u16, cols: u16) {
     // Clear the screen (not the scrollback) rather than trying to patch up whatever
     // the terminal did to the old layout.
@@ -239,6 +239,7 @@ impl Ui {
     term.rows = rows;
     term.cols = cols;
     term.bar = bar;
+    term.drawn_top_rows = 0;
   }
 
   fn view(&self, term: &Term) -> View {
@@ -278,32 +279,50 @@ impl Ui {
     }
     let view = self.view(term);
     let width = usize::from(term.cols).saturating_sub(1).max(40);
-    let mut out = String::from("\x1b[H\x1b[2J");
     let title = format!(
-      "\x1b[1;96m sshproxy \x1b[0m\x1b[38;5;245mv{}  ·  {SLOGAN}\x1b[0m",
+      "\x1b[1;96m sshproxy \x1b[0m\x1b[38;5;245mv{}\x1b[0m",
       env!("CARGO_PKG_VERSION")
     );
-    out.push_str(&title);
-    out.push_str("\r\n\r\n");
-    for line in render::render_dashboard(&view, width) {
-      out.push_str(&line);
-      out.push_str("\r\n");
-    }
-    out.push_str(
-      "\r\n\x1b[1;96m RECENT EVENTS \x1b[0m\x1b[38;5;245m(last 8 · logs are captured, not streamed)\x1b[0m\r\n",
-    );
-    let events: Vec<_> = term.log.iter().rev().take(8).collect();
-    if events.is_empty() {
-      out.push_str("\x1b[38;5;245m  Waiting for events…\x1b[0m\r\n");
-    }
+    let mut top = vec![title, String::new()];
+    top.extend(render::render_dashboard(&view, width));
+    top.push(String::new());
+    top.push("\x1b[1;96m EVENTS \x1b[0m".to_owned());
+
+    // Keep live connection and traffic metrics anchored to the terminal bottom.
+    // Events use only the space left above this fixed status area.
+    let status_rows = if term.bar { BAR_LINES as usize } else { 0 };
+    let top_limit = usize::from(term.rows).saturating_sub(status_rows);
+    top.truncate(top_limit);
+    let event_slots = top_limit.saturating_sub(top.len());
+    let events: Vec<_> = term.log.iter().rev().take(event_slots).collect();
     for event in events.into_iter().rev() {
       let compact = compact_event(event);
       let (clipped, _) = render::fit(&compact, width.saturating_sub(2));
-      out.push_str("  ");
-      out.push_str(&clipped);
-      out.push_str("\x1b[0m\r\n");
+      top.push(format!("  {clipped}\x1b[0m"));
     }
-    out.push_str("\r\n\x1b[38;5;245m  Ctrl+C to quit  ·  Detailed logs remain available in --log-file\x1b[0m\x1b[J");
+
+    // Update only the rows whose contents changed. Clearing the whole screen on each
+    // 500ms tick causes visible flashing and is especially disruptive after Ctrl+C,
+    // while graceful shutdown continues draining active tunnels.
+    let mut out = String::new();
+    for (index, line) in top.iter().enumerate() {
+      out.push_str(&format!("\x1b[{};1H", index + 1));
+      out.push_str(line);
+      out.push_str("\x1b[K");
+    }
+    for row in top.len()..term.drawn_top_rows {
+      out.push_str(&format!("\x1b[{};1H\x1b[2K", row + 1));
+    }
+    term.drawn_top_rows = top.len();
+
+    if term.bar {
+      let status_top = term.rows.saturating_sub(BAR_LINES) + 1;
+      for (index, line) in render::render_bar(&view, width).iter().enumerate() {
+        out.push_str(&format!("\x1b[{};1H", status_top + index as u16));
+        out.push_str(line);
+        out.push_str("\x1b[K");
+      }
+    }
     emit(&out);
   }
 
@@ -339,7 +358,7 @@ impl Ui {
     self.draw_bar(&mut term);
   }
 
-  /// Writes log output into the scroll region.
+  /// Captures log output and repaints the affected dashboard rows.
   fn write_log(&self, buf: &[u8]) {
     let mut term = lock(&self.term);
     if !self.active.load(Ordering::Relaxed) {

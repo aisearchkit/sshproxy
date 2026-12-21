@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::log_throttle::human_duration;
 use crate::metrics::{ConnStats, Snapshot};
 
-use super::{BAR_LINES, Info, SLOGAN};
+use super::{BAR_LINES, Info};
 
 const RESET: &str = "\x1b[0m";
 const BASE: &str = "\x1b[48;5;236m\x1b[38;5;252m";
@@ -162,75 +162,26 @@ pub(super) fn fit(text: &str, max: usize) -> (String, bool) {
 
 pub(super) fn render_dashboard(v: &View, width: usize) -> Vec<String> {
   let s = &v.snap;
-  let status = if s.ssh_up {
-    format!("\x1b[92m● ONLINE\x1b[0m  {}", v.info.ssh_target)
-  } else if s.ssh_sessions_total == 0 {
-    "\x1b[93m◌ CONNECTING\x1b[0m".to_owned()
-  } else {
-    "\x1b[91m● OFFLINE\x1b[0m".to_owned()
-  };
   let mut lines = vec![
-    format!("  SSH LINK     {status}"),
-    format!(
-      "  SESSION      #{}  ·  reconnects {}  ·  uptime {}",
-      s.ssh_sessions_total,
-      s.ssh_sessions_total.saturating_sub(1),
-      secs(s.uptime)
-    ),
-    String::new(),
-    "  CONNECTIONS".to_owned(),
-    format!(
-      "  {:<9} {:>8} {:>9} {:>9}   {}",
-      "PROTOCOL", "ACTIVE", "TOTAL", "FAILED", "LISTENER"
-    ),
-    format!(
-      "  {:<9} {:>8} {:>9} {:>9}   {}",
-      "HTTP",
-      s.http.active,
-      s.http.total,
-      s.http.failed,
-      v.info.http.as_deref().unwrap_or("disabled")
-    ),
-    format!(
-      "  {:<9} {:>8} {:>9} {:>9}   {}",
-      "SOCKS5",
-      s.socks5.active,
-      s.socks5.total,
-      s.socks5.failed,
-      v.info.socks5.as_deref().unwrap_or("disabled")
-    ),
-    format!(
-      "  {:<9} {:>8} {:>9} {:>9}   {}",
-      "ALL",
-      s.http.active + s.socks5.active,
-      s.http.total + s.socks5.total,
-      s.http.failed + s.socks5.failed,
-      ""
-    ),
-    String::new(),
-    "  TRAFFIC".to_owned(),
-    format!("  {:<9} {:>12}/s  {}", "UPLOAD", bytes(v.tx_rate), graph(&v.tx_graph)),
-    format!("  {:<9} {:>12}/s  {}", "DOWNLOAD", bytes(v.rx_rate), graph(&v.rx_graph)),
-    format!(
-      "  {:<9} ↑ {:>12}   ↓ {:>12}",
-      "TOTAL",
-      bytes(s.tx_bytes as f64),
-      bytes(s.rx_bytes as f64)
-    ),
-    String::new(),
     "  SSH CHANNELS".to_owned(),
     format!(
-      "  {:<12} {:>10}  {:<12} {:>10}",
+      "  {:<12} {:>10}   {:<12} {:>10}",
       "OPENING", s.ssh_channel_open_in_flight, "CLOSING", s.ssh_channel_close_in_flight
     ),
     format!(
-      "  {:<12} {:>10}  {:<12} {:>10}",
-      "CLOSED", s.ssh_channel_close_completed, "ERRORS", s.ssh_channel_close_errors
+      "  {:<12} {:>10}   {:<12} {:>10}",
+      "CLOSED", s.ssh_channel_close_completed, "CLOSE ERRORS", s.ssh_channel_close_errors
     ),
     format!("  {:<12} {:>10}", "TIMEOUTS", s.ssh_channel_close_timeouts),
+    String::new(),
+    "  PROCESS".to_owned(),
+    format!("  {:<12} {}", "UPTIME", secs(s.uptime)),
   ];
   if let Some(rss) = v.rss {
-    lines.push(format!("  {:<9} {}", "MEMORY", bytes(rss as f64)));
+    lines.push(format!("  {:<12} {}", "MEMORY", bytes(rss as f64)));
+  }
+  if s.ssh_poisoned > 0 {
+    lines.push(format!("  {:<12} {}", "BLOCKED", s.ssh_poisoned));
   }
   if let Some(alert) = &v.alert {
     lines.insert(0, format!("  \x1b[93m{:?}\x1b[0m  {}", alert.level, alert.text));
@@ -242,8 +193,7 @@ pub(super) fn render_dashboard(v: &View, width: usize) -> Vec<String> {
       if visible.width() <= width {
         line
       } else {
-        let (cut, _) = fit(&visible, width);
-        cut
+        fit(&visible, width).0
       }
     })
     .collect()
@@ -251,10 +201,10 @@ pub(super) fn render_dashboard(v: &View, width: usize) -> Vec<String> {
 
 pub(super) fn render_bar(v: &View, width: usize) -> [String; BAR_LINES as usize] {
   [
-    alert_line(v).render(width),
     session_line(v).render(width),
-    traffic_line(v).render(width),
     proxies_line(v).render(width),
+    traffic_line(v).render(width),
+    alert_line(v).render(width),
   ]
 }
 
@@ -273,15 +223,7 @@ fn alert_line(v: &View) -> Line {
       line.push(BOLD, head).push("", " │ ").push("", a.text.clone());
       line
     }
-    None => {
-      let mut line = Line::new(BASE);
-      line
-        .push(CYAN, " ⇄ ")
-        .push(BOLD, format!("sshproxy v{}", env!("CARGO_PKG_VERSION")))
-        .sep()
-        .push(DIM, SLOGAN);
-      line
-    }
+    None => Line::new(BASE),
   }
 }
 
@@ -421,17 +363,4 @@ pub(super) fn graph(samples: &[f64]) -> String {
       }
     })
     .collect()
-}
-
-/// The box printed at the top of the log area once, at startup.
-pub(super) fn banner() -> String {
-  let title = format!("sshproxy v{}", env!("CARGO_PKG_VERSION"));
-  let inner = title.width().max(SLOGAN.width()) + 2;
-  let pad = |s: &str| format!(" {s}{} ", " ".repeat(inner - 2 - s.width()));
-  format!(
-    "{CYAN}╭{bar}╮\r\n│{BOLD}{t}{RESET}{CYAN}│\r\n│{RESET}{DIM}{s}{RESET}{CYAN}│\r\n╰{bar}╯{RESET}\r\n",
-    bar = "─".repeat(inner),
-    t = pad(&title),
-    s = pad(SLOGAN),
-  )
 }

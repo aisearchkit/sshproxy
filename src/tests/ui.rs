@@ -64,29 +64,28 @@ fn bar_lines_never_exceed_the_width() {
 #[test]
 fn shows_session_traffic_and_proxy_details() {
   let lines = render_bar(&view(), 200).map(|l| strip_ansi(&l));
-  assert!(lines[0].contains(SLOGAN), "{}", lines[0]);
   assert!(
-    lines[1].contains("ONLINE") && lines[1].contains("session #3 up 1h02m"),
+    lines[0].contains("ONLINE") && lines[0].contains("session #3 up 1h02m"),
+    "{}",
+    lines[0]
+  );
+  assert!(lines[0].contains("reconnects 2"), "{}", lines[0]);
+  assert!(
+    lines[1].contains("HTTP 127.0.0.1:8080  2 active · 120 total · 0 failed"),
     "{}",
     lines[1]
   );
-  assert!(lines[1].contains("reconnects 2"), "{}", lines[1]);
+  assert!(lines[1].contains("SOCKS5 127.0.0.1:1080  5 active"), "{}", lines[1]);
   assert!(
     lines[2].contains("1.50 KB/s") && lines[2].contains("3.00 MB/s"),
     "{}",
     lines[2]
   );
   assert!(lines[2].contains("▲ 12.00 MB ▼ 3.00 GB"), "{}", lines[2]);
-  assert!(
-    lines[3].contains("HTTP 127.0.0.1:8080  2 active · 120 total · 0 failed"),
-    "{}",
-    lines[3]
-  );
-  assert!(lines[3].contains("SOCKS5 127.0.0.1:1080  5 active"), "{}", lines[3]);
 }
 
 #[test]
-fn alert_replaces_the_slogan_and_counts_down() {
+fn alert_status_line_shows_active_alert_and_counts_down() {
   let mut v = view();
   v.alert = Some(ActiveAlert {
     level: Level::Warn,
@@ -94,10 +93,9 @@ fn alert_replaces_the_slogan_and_counts_down() {
     remaining: Duration::from_secs(29) + Duration::from_millis(400),
   });
   v.more_alerts = 2;
-  let line = strip_ansi(&render_bar(&v, 100)[0]);
+  let line = strip_ansi(&render_bar(&v, 100)[3]);
   assert!(line.contains("WARN 30s +2"), "{line}");
   assert!(line.contains("something odd"), "{line}");
-  assert!(!line.contains(SLOGAN), "{line}");
 }
 
 #[test]
@@ -143,6 +141,7 @@ fn alert_text_is_flattened_to_one_clean_line() {
       },
       log: VecDeque::new(),
       pending: String::new(),
+      drawn_top_rows: 0,
     }),
     alerts: Mutex::new(Vec::new()),
     info: Mutex::new(Info::default()),
@@ -176,13 +175,6 @@ fn replay_keeps_the_newest_lines_that_fit() {
 }
 
 #[test]
-fn banner_is_a_closed_box() {
-  let widths: Vec<_> = strip_ansi(&banner()).lines().map(|l| l.trim_end().width()).collect();
-  assert_eq!(widths.len(), 4);
-  assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
-}
-
-#[test]
 fn dashboard_events_keep_clock_and_message_without_logger_prefix() {
   let event = "[2026-12-13T11:10:01.130987+08:00 INFO  sshproxy::proxy_http] CONNECT skyeye.chinaunicom.cn:443 · 5ms";
   assert_eq!(
@@ -198,4 +190,15 @@ fn dashboard_events_handle_plain_and_ansi_lines() {
     compact_event("\x1b[32m[2026-12-13T01:02:03.999+08:00 INFO app] connected\x1b[0m"),
     "01:02:03  connected"
   );
+}
+
+#[test]
+fn dashboard_keeps_connection_and_traffic_metrics_in_the_bottom_status_area() {
+  let lines = render::render_dashboard(&view(), 160).join("\\n");
+  assert!(lines.contains("SSH CHANNELS"));
+  assert!(lines.contains("PROCESS"));
+  assert!(!lines.contains("CONNECTIONS"));
+  assert!(!lines.contains("UPLOAD"));
+  assert!(!lines.contains("DOWNLOAD"));
+  assert!(!lines.contains("KB/s"));
 }
