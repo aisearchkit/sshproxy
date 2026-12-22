@@ -679,6 +679,20 @@ for count in 1024 2048; do
     --hold-seconds 5 --timeout 180 --pid "$proxy_pid"
 done
 
+# Verify large bidirectional payloads over the real SSH-backed SOCKS5 tunnel.
+python3 "$repo_root/scripts/benchmark-socks5-throughput.py" \
+  --proxy-port "$socks_port" --target-host 127.0.0.1 --target-port "$echo_port" \
+  --pid "$proxy_pid" --report-json "$work/bulk-throughput.json"
+
+# Sustained multiplexed traffic crosses SSH rekey thresholds while each channel
+# periodically forces TCP backpressure. This catches Session-wide pending-buffer
+# limits that incorrectly treat a per-channel receive window as a global budget.
+python3 "$repo_root/scripts/soak-socks5.py" \
+  --proxy-port "$socks_port" --target-host 127.0.0.1 --target-port "$echo_port" \
+  --duration-seconds 45 --concurrency 32 --payload-bytes 1048576 --interval-ms 250 \
+  --timeout 30 --backpressure-hold-seconds 5 --backpressure-interval-seconds 10 \
+  --pid "$proxy_pid" --report-json "$work/rekey-soak.json"
+
 # Keep established tunnels active while abruptly killing the SSH daemon. Every
 # tunnel must observe EOF/reset, then a new session must recover and serve new work.
 active_ready="$work/active-ready"

@@ -196,7 +196,10 @@ repeats three active-tunnel sshd restart cycles with FD checks, and kills/restar
 while 16 end-to-end tunnels are active. It also retains direct authentication, host-key pin,
 1024/2048 tunnel load, two-hop forwarding, mismatch and invalid-key coverage. The TLS script is
 `scripts/test-tls-tunnel.py`; active-tunnel loss is driven by `scripts/test-active-tunnel-drop.py`.
-The OpenSSH channel-open-under-load phase reports client-visible CONNECT latency and separately
+The OpenSSH integration suite also verifies real 1/10/100 MiB bidirectional payloads and
+runs a 45-second, 32-channel rekey/backpressure soak. The longer `scripts/soak-socks5.py`
+acceptance run remains an operator-run 6/24-hour test; CI does not claim to replace it.
+The channel-open-under-load phase reports client-visible CONNECT latency and separately
 correlates russh local queue-admission wait, Session dispatch wait, and SSH open/confirmation
 round-trip P50/P95/P99 using the per-open diagnostic ID. The same process-level integration
 suite verifies remote HTTP, SOCKS5 and metrics binds are rejected without the explicit

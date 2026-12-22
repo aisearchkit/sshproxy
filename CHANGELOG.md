@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add a real SSH-backed 1/10/100 MiB bidirectional SOCKS5 throughput benchmark with payload verification and process CPU/RSS/FD sampling.
+- Fix russh rekey buffering for multiplexed sessions: account for per-channel receive windows while enforcing a hard 512 MiB pending-packet ceiling.
+
 All notable changes to this project are documented in this file.
 
 ## [0.0.23] — Reliable interactive diagnostics and release hardening (2026-12-21)

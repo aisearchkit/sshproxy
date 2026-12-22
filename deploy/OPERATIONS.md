@@ -248,6 +248,26 @@ throughput, p95/p99 RTT, error-rate, CPU, RSS and recovery SLOs before the run; 
 CI numbers are not production thresholds. Record hardware, OS/kernel, SSH endpoint, network
 path, workload profile and the JSON report in the release acceptance record.
 
+### Large bidirectional payload benchmark
+
+Run `scripts/benchmark-socks5-throughput.py` against a dedicated echo target reachable
+from the SSH server. It opens one real SOCKS5/SSH tunnel per size, streams deterministic
+payloads in one direction while validating the echoed bytes in the reverse direction,
+and reports one-way and aggregate bidirectional throughput. Optional process sampling
+records sshproxy CPU time, RSS and FD deltas.
+
+```sh
+python3 scripts/benchmark-socks5-throughput.py \
+  --proxy-host 127.0.0.1 --proxy-port 3080 \
+  --target-host <test-echo-ip> --target-port <test-echo-port> \
+  --sizes-mib 1 10 100 --pid <sshproxy-pid> \
+  --report-json bulk-throughput.json
+```
+
+The OpenSSH integration suite runs this benchmark automatically after its concurrent
+channel-load phase. Loopback throughput is a regression baseline only; compare results
+on the intended network path before setting production performance targets.
+
 ## Controlled capacity test
 
 Run `scripts/stress-socks5.py` from a host that can reach the local SOCKS5 listener. The

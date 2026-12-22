@@ -29,8 +29,17 @@ whether the terminal message was `CHANNEL_EOF` or `CHANNEL_CLOSE`; the ordinary
 uses this signal only for connection diagnostics. Focused regression tests verify both
 message kinds and that data queued before `CHANNEL_CLOSE` is still drained first.
 
-These changes affect only local read-side interpretation and optional diagnostics;
-they do not alter packet ordering, channel flow control, or Session scheduling.
+The rekey path also bounds packets that arrive after a locally initiated KEXINIT
+but before the peer's KEXINIT. That budget now scales with the number of channels
+because `window_size` is a per-channel receive window, not a Session-wide budget.
+The total is capped at 512 MiB so a peer that stalls rekey cannot grow memory
+without bound. Client and server use the same calculation. A regression test covers
+zero, 32, and 2048 channels and the hard ceiling; a real-OpenSSH 32-channel soak
+exercises repeated rekeys with sustained bidirectional data and TCP backpressure.
+
+These changes affect local read-side interpretation, optional diagnostics, and
+rekey-time in-flight packet accounting; they do not alter packet ordering, normal
+channel flow control, or Session scheduling.
 
 No queue priority, queue capacity, drain batch size, select branch, flow-control
 rule, or window accounting is changed. When upgrading russh, rebase the local

@@ -65,7 +65,9 @@ use crate::cipher::{self, OpeningKey, clear};
 use crate::kex::{KexAlgorithmImplementor, KexCause, KexProgress, SessionKexState};
 use crate::keys::PrivateKeyWithHashAlg;
 use crate::msg::{is_kex_msg, validate_server_msg_strict_kex};
-use crate::session::{CommonSession, EncryptedState, GlobalRequestResponse, NewKeys};
+use crate::session::{
+    CommonSession, EncryptedState, GlobalRequestResponse, NewKeys, pending_buffer_limit,
+};
 use crate::ssh_read::SshRead;
 use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer, SshId};
 use crate::{
@@ -2184,8 +2186,21 @@ async fn reply<H: Handler>(
                     return Err(crate::Error::Inconsistent.into());
                 }
                 session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                let channel_count = session
+                    .common
+                    .encrypted
+                    .as_ref()
+                    .map_or(0, |encrypted| encrypted.channels.len());
+                let pending_limit =
+                    pending_buffer_limit(session.common.config.window_size, channel_count);
+                if u64::from(session.pending_len) > pending_limit {
+                    debug!(
+                        "rekey pending buffer limit reached: pending_bytes={} limit_bytes={} channels={} channel_window_bytes={}",
+                        session.pending_len,
+                        pending_limit,
+                        channel_count,
+                        session.common.config.window_size,
+                    );
                     return Err(crate::Error::Pending.into());
                 }
             }

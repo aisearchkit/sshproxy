@@ -34,6 +34,18 @@ use crate::{
     ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, auth, cipher, mac, msg, negotiation,
 };
 
+/// Hard ceiling for packets accepted while a rekey is waiting for the peer KEXINIT.
+/// The receive window is per channel, so the allowance scales with open channels,
+/// while this cap keeps a peer that stalls rekey from growing memory without bound.
+pub(crate) const MAX_PENDING_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn pending_buffer_limit(window_size: u32, channel_count: usize) -> u64 {
+    let windows = (channel_count as u64).saturating_add(2);
+    u64::from(window_size)
+        .saturating_mul(windows)
+        .min(MAX_PENDING_BUFFER_BYTES)
+}
+
 #[derive(Debug)]
 pub(crate) struct Encrypted {
     pub state: EncryptedState,
@@ -906,11 +918,23 @@ mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use bytes::Bytes;
 
-    use super::{Encrypted, EncryptedState, Exchange};
+    use super::{Encrypted, EncryptedState, Exchange, pending_buffer_limit, MAX_PENDING_BUFFER_BYTES};
     use crate::compression::{Compression, Decompress};
     use crate::kex::{KEXES, NONE};
     use crate::sshbuffer::PacketWriter;
     use crate::{ChannelId, ChannelParams, CryptoVec, Limits, mac, msg};
+
+    #[test]
+    fn pending_buffer_limit_scales_with_channel_windows_and_has_a_hard_ceiling() {
+        let window = 128 * 1024;
+        assert_eq!(pending_buffer_limit(window, 0), 2 * u64::from(window));
+        assert_eq!(pending_buffer_limit(window, 32), 34 * u64::from(window));
+        assert_eq!(pending_buffer_limit(window, 2048), 2050 * u64::from(window));
+        assert_eq!(
+            pending_buffer_limit(256 * 1024 * 1024, 32),
+            MAX_PENDING_BUFFER_BYTES
+        );
+    }
 
     fn test_encrypted() -> Encrypted {
         Encrypted {
