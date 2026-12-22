@@ -1,20 +1,26 @@
-# sshproxy 0.0.23 — Reliable interactive diagnostics
+# sshproxy 0.0.24 — Multiplexed SSH rekey stability
 
-This release hardens the terminal debugging and packet-capture workflow.
+This release fixes a session-level buffering limit that could incorrectly treat a single channel receive window as the entire SSH session budget. Multiplexed sessions now scale the pending-packet budget with channel count while retaining a hard 512 MiB ceiling.
 
-## Dashboard diagnostics
+## SSH reliability and diagnostics
 
-- `D` toggles temporary DEBUG logging when `RUST_LOG` is not explicitly configured. Explicit environment filters remain authoritative.
-- `P` starts/stops full bidirectional payload capture for HTTP Forward, HTTP CONNECT and SOCKS5 tunnels.
-- PCAP records use stable, per-trace synthetic TCP endpoints to keep unrelated requests separate in Wireshark, with valid IPv4/TCP checksums.
-- Buffered capture writes are flushed and synced when stopped; size-limit and write-error states are distinguished, and finalization failures are reported.
-- Capture files remain in the system temporary directory and are limited to 256 MiB.
+- Prevent valid concurrent channel traffic from triggering premature rekey pending-buffer-limit disconnects.
+- Apply the corrected budget consistently to russh client and server sessions.
+- Log pending bytes, configured limit, channel count, and per-channel receive window when the budget is exceeded.
+- Document the buffering model and its operational boundary.
+
+## Performance and regression coverage
+
+- Add an SSH-backed 1/10/100 MiB bidirectional SOCKS5 throughput benchmark with payload verification and CPU/RSS/FD sampling.
+- Add a real OpenSSH 32-channel rekey/backpressure integration soak.
 
 ## Validation
 
 - `cargo fmt --all -- --check`
-- `cargo test --all-targets --all-features --locked`
-- `cargo clippy --all-targets --all-features --locked -- -D warnings`
-- Locked optimized release build and native runtime smoke
+- `cargo test --locked`
+- `cargo clippy --locked --all-targets -- -D warnings`
+- Vendored russh tests and Clippy
+- GitHub CI and Native Smoke
+- Real OpenSSH 32-channel rekey/backpressure soak
 
-**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.22...v0.0.23
+**Full Changelog:** https://github.com/aisearchkit/sshproxy/compare/v0.0.23...v0.0.24

@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## [0.0.24] — Multiplexed SSH rekey stability and throughput validation (2026-12-22)
 
-- Add a real SSH-backed 1/10/100 MiB bidirectional SOCKS5 throughput benchmark with payload verification and process CPU/RSS/FD sampling.
 - Fix russh rekey buffering for multiplexed sessions: account for per-channel receive windows while enforcing a hard 512 MiB pending-packet ceiling.
+- Add actionable diagnostics when the session pending-packet budget is exceeded.
+- Add a real SSH-backed 1/10/100 MiB bidirectional SOCKS5 throughput benchmark with payload verification and process CPU/RSS/FD sampling.
+- Add a 45-second OpenSSH rekey/backpressure integration soak with 32 concurrent channels.
+
+## Unreleased
 
 All notable changes to this project are documented in this file.
 
