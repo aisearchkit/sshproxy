@@ -203,16 +203,23 @@ where
       break;
     }
     let mut offset = 0;
+    let mut chunk_copied = 0_u64;
     while offset < n {
-      let written = writer.write(&buffer[offset..n]).await.map_err(|source| {
-        timeline.record(TimelineEvent::IoErrorObserved);
-        DirectionalIoError {
-          source,
-          direction,
-          operation: IoOperation::Write,
+      let written = match writer.write(&buffer[offset..n]).await {
+        Ok(written) => written,
+        Err(source) => {
+          // Publish partial progress if a later write in this read chunk fails.
+          byte_count.fetch_add(chunk_copied, Ordering::Relaxed);
+          timeline.record(TimelineEvent::IoErrorObserved);
+          return Err(DirectionalIoError {
+            source,
+            direction,
+            operation: IoOperation::Write,
+          });
         }
-      })?;
+      };
       if written == 0 {
+        byte_count.fetch_add(chunk_copied, Ordering::Relaxed);
         timeline.record(TimelineEvent::IoErrorObserved);
         return Err(DirectionalIoError {
           source: io::Error::new(io::ErrorKind::WriteZero, "tunnel writer returned zero bytes"),
@@ -232,8 +239,11 @@ where
       );
       offset += written;
       copied = copied.saturating_add(written as u64);
-      byte_count.fetch_add(written as u64, Ordering::Relaxed);
+      chunk_copied = chunk_copied.saturating_add(written as u64);
     }
+    // The error path above still publishes partial writes, while the common path
+    // performs one atomic update per read chunk rather than per partial write.
+    byte_count.fetch_add(chunk_copied, Ordering::Relaxed);
   }
   let direction_code = match direction {
     Direction::ClientToUpstream => 1,

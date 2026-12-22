@@ -2,6 +2,7 @@ use super::*;
 
 mod socks5_tests {
   use super::*;
+  use std::collections::VecDeque;
   use std::sync::Mutex;
   use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -73,6 +74,30 @@ mod socks5_tests {
     stream: Mutex<Option<DuplexStream>>,
   }
 
+  struct QueuedDuplexConnector {
+    streams: Mutex<VecDeque<DuplexStream>>,
+  }
+
+  impl Connector for QueuedDuplexConnector {
+    type Connection = DuplexStream;
+
+    async fn connect(
+      &self,
+      _dst: &InetAddr,
+      _src: &SocketAddr,
+      _timeouts: ConnectTimeouts,
+    ) -> Result<Self::Connection, ConnectError> {
+      self
+        .streams
+        .lock()
+        .unwrap()
+        .pop_front()
+        .ok_or_else(|| ConnectError::Rejected {
+          reason: "test connector has no remaining streams".into(),
+        })
+    }
+  }
+
   impl Connector for DuplexConnector {
     type Connection = DuplexStream;
 
@@ -96,6 +121,15 @@ mod socks5_tests {
   async fn start_duplex_proxy(
     connector: Arc<DuplexConnector>,
   ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    start_duplex_proxy_with_connector(connector).await
+  }
+
+  async fn start_duplex_proxy_with_connector<C>(
+    connector: Arc<C>,
+  ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>)
+  where
+    C: Connector<Connection = DuplexStream> + Send + Sync + 'static,
+  {
     let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -163,6 +197,56 @@ mod socks5_tests {
       .unwrap();
     assert!(unexpected.is_empty());
     upstream.shutdown().await.unwrap();
+    stop_duplex_proxy(shutdown, server).await;
+  }
+
+  #[tokio::test]
+  async fn one_channel_io_failure_does_not_interrupt_an_unrelated_channel() {
+    let (failed_proxy_stream, failed_peer) = tokio::io::duplex(32);
+    drop(failed_peer);
+    let (healthy_proxy_stream, mut healthy_peer) = tokio::io::duplex(1024);
+    let connector = Arc::new(QueuedDuplexConnector {
+      streams: Mutex::new(VecDeque::from([failed_proxy_stream, healthy_proxy_stream])),
+    });
+    let (addr, shutdown, server) = start_duplex_proxy_with_connector(connector).await;
+
+    // Establish the failing Channel first so the connector hands out streams in a
+    // deterministic order. Its peer has already gone away, so tunnel I/O must fail.
+    let mut failed_client = socks5_connect(addr).await;
+    let mut healthy_client = socks5_connect(addr).await;
+
+    failed_client.write_all(b"trigger-channel-failure").await.unwrap();
+    failed_client.shutdown().await.unwrap();
+    let mut failed_response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), failed_client.read_to_end(&mut failed_response))
+      .await
+      .expect("failed Channel must close its own client connection")
+      .unwrap();
+    assert!(failed_response.is_empty());
+
+    let request = b"healthy-channel-still-works";
+    let response = b"healthy-channel-response";
+    healthy_client.write_all(request).await.unwrap();
+    healthy_client.shutdown().await.unwrap();
+    let mut received_request = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), healthy_peer.read_to_end(&mut received_request))
+      .await
+      .expect("healthy Channel must continue receiving the complete request")
+      .unwrap();
+    assert_eq!(received_request, request);
+    healthy_peer.write_all(response).await.unwrap();
+    healthy_peer.shutdown().await.unwrap();
+
+    let mut received_response = Vec::new();
+    tokio::time::timeout(
+      Duration::from_secs(3),
+      healthy_client.read_to_end(&mut received_response),
+    )
+    .await
+    .expect("healthy Channel must continue returning the complete response")
+    .unwrap();
+    assert_eq!(received_response, response);
+
     stop_duplex_proxy(shutdown, server).await;
   }
 

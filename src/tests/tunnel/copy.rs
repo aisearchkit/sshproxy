@@ -146,6 +146,59 @@ async fn identifies_direction_and_operation_for_read_errors() {
   assert_eq!(error.operation, IoOperation::Read);
 }
 
+struct PartialThenFailWriter {
+  written: usize,
+}
+
+impl tokio::io::AsyncWrite for PartialThenFailWriter {
+  fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
+    if self.written == 0 {
+      let written = buffer.len().min(2);
+      self.written += written;
+      Poll::Ready(Ok(written))
+    } else {
+      Poll::Ready(Err(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "injected failure after partial write",
+      )))
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[tokio::test]
+async fn publishes_partial_chunk_byte_count_when_a_later_write_fails() {
+  let (mut reader, mut source) = tokio::io::duplex(16);
+  source.write_all(b"abcdefgh").await.unwrap();
+  source.shutdown().await.unwrap();
+  let mut writer = PartialThenFailWriter { written: 0 };
+  let first_eof = AtomicU8::new(0);
+  let byte_count = AtomicU64::new(0);
+  let timeline = TimelineRecorder::new();
+
+  let error = copy_and_shutdown(
+    &mut reader,
+    &mut writer,
+    &first_eof,
+    Direction::ClientToUpstream,
+    16,
+    &byte_count,
+    &timeline,
+  )
+  .await
+  .unwrap_err();
+
+  assert_eq!(error.operation, IoOperation::Write);
+  assert_eq!(byte_count.load(Ordering::Relaxed), 2);
+}
+
 struct FailingWriter {
   fail_on: IoOperation,
 }
