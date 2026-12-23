@@ -55,20 +55,28 @@ def process_snapshot(pid: int | None):
 
 async def soak_worker(args, index: int, deadline: float, result: dict) -> None:
     reader = writer = None
+    worker_started = time.monotonic()
+    phase = "connect"
     try:
         async with asyncio.timeout(args.timeout):
             reader, writer = await asyncio.open_connection(args.proxy_host, args.proxy_port)
+            phase = "SOCKS5 method negotiation write"
             writer.write(b"\x05\x01\x00")
             await writer.drain()
+            phase = "SOCKS5 method negotiation read"
             if await reader.readexactly(2) != b"\x05\x00":
                 raise RuntimeError("proxy rejected no-auth SOCKS5 negotiation")
             request = b"\x05\x01\x00" + encode_address(args.target_host) + args.target_port.to_bytes(2, "big")
+            phase = "SOCKS5 CONNECT write"
             writer.write(request)
             await writer.drain()
+            phase = "SOCKS5 CONNECT reply"
             reply = await read_reply(reader)
             if reply != 0:
                 raise RuntimeError(f"SOCKS5 CONNECT failed with reply code {reply}")
         result["established"] = True
+        result["established_elapsed_seconds"] = time.monotonic() - worker_started
+        result["last_success_elapsed_seconds"] = time.monotonic() - worker_started
 
         sequence = 0
         payload = bytes(((offset + index) & 0xFF) for offset in range(args.payload_bytes))
@@ -78,25 +86,33 @@ async def soak_worker(args, index: int, deadline: float, result: dict) -> None:
                 # Deliberately stop reading while the target echoes this payload.
                 # The remote writer should block on SSH channel flow control until
                 # this client resumes reading, then recover without data loss.
+                phase = "backpressure payload drain"
                 writer.write(payload)
                 await asyncio.wait_for(writer.drain(), timeout=args.timeout)
+                phase = "intentional backpressure hold"
                 await asyncio.sleep(args.backpressure_hold_seconds)
+                phase = "backpressure echo read"
                 echoed = await asyncio.wait_for(reader.readexactly(len(payload)), timeout=args.timeout)
                 if echoed != payload:
                     raise RuntimeError("backpressure recovery payload mismatch")
                 result["round_trips"] += 1
                 result["backpressure_events"] += 1
                 result["bytes_each_direction"] += len(payload)
+                result["last_success_elapsed_seconds"] = time.monotonic() - worker_started
                 next_backpressure = time.monotonic() + args.backpressure_interval_seconds
                 continue
             started = time.perf_counter()
+            phase = "payload drain"
             writer.write(payload)
             await asyncio.wait_for(writer.drain(), timeout=args.timeout)
+            phase = "echo read"
             echoed = await asyncio.wait_for(reader.readexactly(len(payload)), timeout=args.timeout)
             if echoed != payload:
                 raise RuntimeError("echo payload mismatch")
             result["round_trips"] += 1
             result["bytes_each_direction"] += len(payload)
+            result["last_success_elapsed_seconds"] = time.monotonic() - worker_started
+            phase = "idle interval"
             sample_limit = max(1, 100000 // args.concurrency)
             if sequence % args.latency_sample_every == 0 and len(result["latency_ms"]) < sample_limit:
                 result["latency_ms"].append((time.perf_counter() - started) * 1000)
@@ -104,7 +120,13 @@ async def soak_worker(args, index: int, deadline: float, result: dict) -> None:
             if args.interval_ms:
                 await asyncio.sleep(args.interval_ms / 1000)
     except Exception as exc:
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["failure_elapsed_seconds"] = time.monotonic() - worker_started
+        result["failure_phase"] = phase
+        result["error"] = (
+            f"worker={index} phase={phase} elapsed={result['failure_elapsed_seconds']:.3f}s "
+            f"round_trips={result['round_trips']} bytes_each_direction={result['bytes_each_direction']} "
+            f"{type(exc).__name__}: {exc}"
+        )
     finally:
         if writer is not None:
             writer.close()
@@ -165,8 +187,8 @@ async def main() -> int:
     started = time.monotonic()
     deadline = started + args.duration_seconds
     results = [
-        {"established": False, "round_trips": 0, "backpressure_events": 0, "bytes_each_direction": 0, "latency_ms": [], "error": None}
-        for _ in range(args.concurrency)
+        {"index": index, "established": False, "round_trips": 0, "backpressure_events": 0, "bytes_each_direction": 0, "latency_ms": [], "error": None}
+        for index in range(args.concurrency)
     ]
     await asyncio.gather(*(soak_worker(args, i, deadline, result) for i, result in enumerate(results)))
     elapsed = time.monotonic() - started
@@ -204,6 +226,10 @@ async def main() -> int:
         "process_after": after,
         "process_peaks": peaks,
         "errors": failures[:20],
+        "workers": [
+            {key: value for key, value in result.items() if key != "latency_ms"}
+            for result in results
+        ],
     }
     print(
         f"soak: {elapsed:.1f}s; tunnels={established}/{args.concurrency}; "

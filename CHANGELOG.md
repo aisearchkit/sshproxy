@@ -9,6 +9,8 @@
 
 ## Unreleased
 
+- Improve long-running SOCKS5 soak diagnostics with per-worker failure phase, elapsed time, last successful round trip, and transfer counters.
+
 All notable changes to this project are documented in this file.
 
 ## [0.0.23] — Reliable interactive diagnostics and release hardening (2026-12-21)
