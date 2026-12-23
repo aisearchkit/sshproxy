@@ -34,7 +34,7 @@ addr = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 
 # YAML serialization/deserialization support based on saphyr
-serde-saphyr = "2.1"
+serde-saphyr = "3.0"
 
 # Async retry framework with backoff strategies
 # tokio-sleep feature provides Tokio timer integration
