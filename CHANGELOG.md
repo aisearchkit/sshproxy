@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.0.25] — Improved long-running soak diagnostics (2026-12-23)
+
+- Extend SOCKS5 soak failure reports with per-worker index, failure phase, elapsed time, last successful round trip, completed round trips, and directional byte counters.
+- Make intermittent soak failures actionable without changing proxy runtime behavior or traffic handling.
+
 ## [0.0.24] — Multiplexed SSH rekey stability and throughput validation (2026-12-22)
 
 - Fix russh rekey buffering for multiplexed sessions: account for per-channel receive windows while enforcing a hard 512 MiB pending-packet ceiling.
